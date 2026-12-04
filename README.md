@@ -77,6 +77,12 @@ python -m bpic17_app --xes "path/ke/BPI Challenge 2017.xes"
 - **Resource.** **Any Resource** tetap menghitung kemunculan event tanpa resource yang diketahui. Opsi pengecualian hanya berlaku untuk **Same Resource**. Saat opsi dimatikan, kelompok dengan ID kosong atau tidak dikenal dapat muncul sebagai kelompok tersendiri.
 - **Grafik.** **Duration & Activity Prevalence** membandingkan persentase case yang mengandung aktivitas pada kelompok fast dan slow. **DFG (Elapsed Gaps)** menampilkan rata-rata selang antara timestamp event sumber dan timestamp event berikutnya. Jika tersedia, DFG memakai `start_timestamp` untuk urutan dan untuk waktu mulai event berikutnya. Selang ini berbeda dari durasi pengerjaan satu aktivitas. Tabel **Inductive Miner (Process Tree)** menyertakan `child_order` agar urutan anak dapat diperiksa.
 
+### Pilihan Ekspor
+
+- **Export CSV** memakai **Visible rows – Exact CSV** secara default. Visible rows berarti baris yang lolos pencarian tabel. **All rows** menyertakan baris yang tersembunyi oleh pencarian. Kedua pilihan mengikuti urutan sortir tabel.
+- **Exact CSV** mempertahankan nilai teks untuk alat analisis. **Spreadsheet-protected CSV** menambahkan awalan literal `Text: ` pada teks yang menyerupai formula, termasuk judul kolom jika perlu. Nilai numerik tetap. Gunakan Exact CSV saat nilai teks asli dibutuhkan.
+- Ekspor CSV dari GUI menyertakan file pendamping `<nama-file>.csv.pm4py.json` jika nama file berakhiran `.csv`. File ini mencatat log sumber, cakupan, pengaturan yang diterapkan, dan hash SHA-256 CSV. **Export Summary (CSV)** memuat preset latihan dan hasil pemisahan durasi yang terakhir diterapkan. PNG menyimpan metadata model yang tampil dan memakai algoritma model tersebut untuk nama file awal.
+
 ### Menjalankan Pengujian Unit & Demo Log Sintetis (Edge Cases)
 1. **Pengujian otomatis via terminal:**
    ```powershell

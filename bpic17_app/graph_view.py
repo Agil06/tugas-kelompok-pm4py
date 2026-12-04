@@ -2,10 +2,11 @@
 
 from __future__ import annotations
 
+import json
 import math
-from typing import Dict, Iterator, List, Optional, Tuple
+from typing import Any, Dict, Iterator, List, Mapping, Optional, Tuple
 
-from PySide6.QtCore import QPointF, QRectF, Qt, QTimer, Signal
+from PySide6.QtCore import QIODevice, QPointF, QRectF, QSaveFile, Qt, QTimer, Signal
 from PySide6.QtGui import (
     QBrush,
     QColor,
@@ -29,6 +30,25 @@ from PySide6.QtWidgets import (
 )
 
 from bpic17_app.discovery import DiscoveryResult, GraphEdge, GraphNode
+
+
+PNG_PROVENANCE_KEY = "PM4Py Provenance"
+
+
+def save_png_image(img: QImage, file_path: str) -> None:
+    """Encode a detached image and atomically replace the requested PNG."""
+    if img.isNull():
+        raise ValueError("There is no graph image to export.")
+    destination = QSaveFile(file_path)
+    destination.setDirectWriteFallback(False)
+    if not destination.open(QIODevice.OpenModeFlag.WriteOnly):
+        raise OSError(f"Could not open the PNG destination: {destination.errorString()}")
+    if not img.save(destination, "PNG"):
+        reason = destination.errorString()
+        destination.cancelWriting()
+        raise OSError(f"Could not encode or write the PNG: {reason}")
+    if not destination.commit():
+        raise OSError(f"Could not replace the PNG: {destination.errorString()}")
 
 
 def _heat_color(heat: float) -> QColor:
@@ -380,6 +400,10 @@ class ProcessGraphView(QGraphicsView):
     def is_building(self) -> bool:
         return self._build_items is not None
 
+    @property
+    def has_exportable_graph(self) -> bool:
+        return bool(self._node_items) and not self.is_building
+
     def render_discovery(self, result: DiscoveryResult) -> None:
         self._build_timer.stop()
         self._build_items = None
@@ -485,16 +509,31 @@ class ProcessGraphView(QGraphicsView):
         self.scale(factor, factor)
 
     def export_png(self, file_path: str) -> None:
-        bounds = self._scene.itemsBoundingRect().adjusted(-40, -40, 40, 40)
-        if bounds.isEmpty():
-            return
+        save_png_image(self.snapshot_png(), file_path)
+
+    def snapshot_png(self, provenance: Optional[Mapping[str, Any]] = None) -> QImage:
+        """Rasterize the current complete graph on the GUI thread."""
+        if not self.has_exportable_graph:
+            raise ValueError("Wait for a complete process model before exporting a PNG.")
+        scene_bounds = self._graph_bounds or self._scene.itemsBoundingRect()
+        if scene_bounds.isEmpty():
+            raise ValueError("The process model has no drawable bounds.")
+        bounds = scene_bounds.adjusted(-40, -40, 40, 40)
         scale = 2.0
         w = max(800, min(6000, int(bounds.width() * scale)))
         h = max(500, min(4000, int(bounds.height() * scale)))
         img = QImage(w, h, QImage.Format_ARGB32)
+        if img.isNull():
+            raise OSError("Could not allocate the graph image.")
         img.fill(QColor("#0b1120"))
         painter = QPainter(img)
-        painter.setRenderHints(QPainter.Antialiasing | QPainter.TextAntialiasing)
-        self._scene.render(painter, QRectF(0, 0, w, h), bounds)
-        painter.end()
-        img.save(file_path, "PNG")
+        if not painter.isActive():
+            raise OSError("Could not start rendering the graph image.")
+        try:
+            painter.setRenderHints(QPainter.Antialiasing | QPainter.TextAntialiasing)
+            self._scene.render(painter, QRectF(0, 0, w, h), bounds)
+        finally:
+            painter.end()
+        if provenance is not None:
+            img.setText(PNG_PROVENANCE_KEY, json.dumps(provenance, ensure_ascii=True))
+        return img

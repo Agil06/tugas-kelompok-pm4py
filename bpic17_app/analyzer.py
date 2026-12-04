@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import csv
 import os
 import platform
 from dataclasses import dataclass
@@ -12,6 +11,8 @@ from typing import Any, Callable, Dict, List, Mapping, Optional, Tuple
 import numpy as np
 import pandas as pd
 import pm4py
+
+from bpic17_app.exporting import export_dataframe_csv, export_summary_rows
 
 REQUIRED_COLUMNS = ("case:concept:name", "concept:name", "time:timestamp")
 LIFECYCLE_COLUMN = "lifecycle:transition"
@@ -1054,7 +1055,7 @@ def build_overall_summary_rows(bundle: AnalysisBundle) -> List[Dict[str, Any]]:
     rows.append(
         {
             "analysis_category": "Duration Split (Fast Cases)",
-            "filter_rule": f"Case duration < {bundle.fast_slow['threshold_days']:.1f} days",
+            "filter_rule": f"Case duration < {bundle.fast_slow['threshold_days']} days",
             "case_count": bundle.fast_slow["fast_count"],
             "denominator_cases": total_cases,
             "percentage": f"{bundle.fast_slow['fast_pct']:.2f}%",
@@ -1064,7 +1065,7 @@ def build_overall_summary_rows(bundle: AnalysisBundle) -> List[Dict[str, Any]]:
     rows.append(
         {
             "analysis_category": "Duration Split (Slow Cases)",
-            "filter_rule": f"Case duration >= {bundle.fast_slow['threshold_days']:.1f} days",
+            "filter_rule": f"Case duration >= {bundle.fast_slow['threshold_days']} days",
             "case_count": bundle.fast_slow["slow_count"],
             "denominator_cases": total_cases,
             "percentage": f"{bundle.fast_slow['slow_pct']:.2f}%",
@@ -1075,17 +1076,5 @@ def build_overall_summary_rows(bundle: AnalysisBundle) -> List[Dict[str, Any]]:
 
 
 def export_summary_csv(bundle: AnalysisBundle, output_path: str) -> None:
-    """Export summary metrics to CSV using stdlib csv."""
-    rows = build_overall_summary_rows(bundle)
-    if not rows:
-        return
-    fieldnames = list(rows[0].keys())
-    with open(output_path, "w", newline="", encoding="utf-8") as f:
-        writer = csv.DictWriter(f, fieldnames=fieldnames)
-        writer.writeheader()
-        writer.writerows(rows)
-
-
-def export_dataframe_csv(df: pd.DataFrame, output_path: str) -> None:
-    """Export any table DataFrame to CSV."""
-    df.to_csv(output_path, index=False, encoding="utf-8")
+    """Save the exercise summary with the original CSV fields."""
+    export_summary_rows(build_overall_summary_rows(bundle), output_path)

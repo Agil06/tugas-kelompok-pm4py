@@ -5,7 +5,9 @@ from __future__ import annotations
 import os
 import sys
 from dataclasses import dataclass
+from functools import partial
 from html import escape
+from pathlib import Path
 from typing import Any, Callable, Dict, List, Mapping, NamedTuple, Optional, Set
 
 import matplotlib
@@ -58,8 +60,7 @@ from PySide6.QtWidgets import (
 from bpic17_app.analyzer import (
     AnalysisBundle,
     analyze_fast_slow,
-    export_dataframe_csv,
-    export_summary_csv,
+    build_overall_summary_rows,
     filter_by_activity_rule,
     filter_rework_and_resource,
     filter_sequence_relation,
@@ -68,7 +69,8 @@ from bpic17_app.analyzer import (
     run_full_analysis,
 )
 from bpic17_app.discovery import DiscoveryResult, discover_process_model
-from bpic17_app.graph_view import ProcessGraphView
+from bpic17_app.exporting import export_dataframe_csv, export_summary_rows
+from bpic17_app.graph_view import ProcessGraphView, save_png_image
 
 
 APP_STYLESHEET = """
@@ -417,6 +419,28 @@ class FilterWorker(QThread):
             self.frames = None
 
 
+class ExportWorker(QThread):
+    """Write a captured export without accessing a widget or table model."""
+
+    def __init__(
+        self, destination: str, save: Callable[[], Path | None], parent: QWidget
+    ) -> None:
+        super().__init__(parent)
+        self.destination = destination
+        self._save: Optional[Callable[[], Path | None]] = save
+        self.companion: Optional[Path] = None
+        self.error: Optional[str] = None
+
+    def run(self) -> None:
+        try:
+            assert self._save is not None
+            self.companion = self._save()
+        except Exception as exc:
+            self.error = str(exc)
+        finally:
+            self._save = None
+
+
 class WrappingLayout(QLayout):
     """Arrange controls left to right, wrapping whole controls when space runs out."""
 
@@ -537,6 +561,7 @@ class SearchableTableWidget(QWidget):
 
     case_selected = Signal(str)
     search_applied = Signal()
+    export_requested = Signal(object)
 
     def __init__(
         self,
@@ -548,6 +573,7 @@ class SearchableTableWidget(QWidget):
         case_id_only: bool = False,
     ) -> None:
         super().__init__(parent)
+        self.title = title
         layout = QVBoxLayout(self)
         layout.setContentsMargins(0, 0, 0, 0)
         layout.setSpacing(6)
@@ -692,18 +718,44 @@ class SearchableTableWidget(QWidget):
             self.case_selected.emit(cid)
 
     def _export_csv(self) -> None:
-        df = self.model.dataframe()
-        if df.empty:
-            QMessageBox.information(self, "Export CSV", "No table data to export.")
-            return
-        path, _ = QFileDialog.getSaveFileName(
-            self, "Export Table to CSV", "analysis_table.csv", "CSV Files (*.csv)"
+        self.export_requested.emit(self)
+
+    def export_row_order(self, visible_only: bool) -> Optional[np.ndarray]:
+        """Capture source indices in the active Qt sort order on the GUI thread."""
+        row_count = self.model.rowCount()
+        proxy = self.proxy
+        column = proxy.sortColumn()
+        order = proxy.sortOrder()
+        if column < 0 and (not visible_only or proxy.rowCount() == row_count):
+            if order == Qt.AscendingOrder:
+                return None
+            return np.arange(row_count - 1, -1, -1, dtype=np.intp)
+
+        visible = np.fromiter(
+            (proxy.mapToSource(proxy.index(row, 0)).row() for row in range(proxy.rowCount())),
+            dtype=np.intp,
+            count=proxy.rowCount(),
         )
-        if path:
-            export_dataframe_csv(df, path)
-            QMessageBox.information(
-                self, "Export CSV", f"Saved {len(df):,} rows to:\n{path}"
-            )
+        if visible_only or len(visible) == row_count:
+            return visible
+
+        unfiltered = QSortFilterProxyModel()
+        unfiltered.setSourceModel(self.model)
+        unfiltered.setSortCaseSensitivity(proxy.sortCaseSensitivity())
+        unfiltered.setSortLocaleAware(proxy.isSortLocaleAware())
+        unfiltered.setSortRole(proxy.sortRole())
+        unfiltered.sort(column, order)
+        positions = np.fromiter(
+            (unfiltered.mapToSource(unfiltered.index(row, 0)).row() for row in range(row_count)),
+            dtype=np.intp,
+            count=row_count,
+        )
+        # Qt's stable sort can retain a prior order within equal values. Keep
+        # the visible rows in that order when inserting the hidden rows.
+        is_visible = np.zeros(row_count, dtype=bool)
+        is_visible[visible] = True
+        positions[is_visible[positions]] = visible
+        return positions
 
 
 class MainWindow(QMainWindow):
@@ -720,6 +772,7 @@ class MainWindow(QMainWindow):
         self.worker: Optional[AnalysisWorker] = None
         self.discovery_worker: Optional[DiscoveryWorker] = None
         self.filter_worker: Optional[FilterWorker] = None
+        self.export_worker: Optional[ExportWorker] = None
         self._filter_requests: Dict[str, FilterRequest] = {}
         self._pending_filters: Dict[str, FilterRequest] = {}
         self._applied_filter_settings: Dict[str, tuple[Any, ...]] = {}
@@ -871,6 +924,8 @@ class MainWindow(QMainWindow):
             self.seq_witness_table, self.fs_comp_table, self.fs_slow_cases_table,
             self.explorer_cases_table, self.explorer_trace_table, self.disc_table,
         )
+        for table in self._search_tables:
+            table.export_requested.connect(self._export_table_csv)
         self._filter_buttons = {
             "outcome": (self.out_apply_btn, self.out_apply_btn.text()),
             "rework": (self.rw_apply_btn, self.rw_apply_btn.text()),
@@ -1493,8 +1548,12 @@ class MainWindow(QMainWindow):
         self.open_act.setEnabled(can_open)
         self.rerun_btn.setEnabled(has_dataset)
         self.reset_filters_btn.setEnabled(has_dataset)
-        self.export_summary_btn.setEnabled(has_dataset)
-        self.export_all_act.setEnabled(has_dataset)
+        can_export = has_dataset and self.export_worker is None
+        self.export_summary_btn.setEnabled(can_export)
+        self.export_all_act.setEnabled(can_export)
+        self.disc_export_btn.setEnabled(can_export and self._has_displayed_model())
+        for table in self._search_tables:
+            table.export_btn.setEnabled(can_export)
         current_discovery_running = (
             self.discovery_worker is not None
             and self._is_current_discovery_request(self.discovery_worker.request)
@@ -1531,7 +1590,9 @@ class MainWindow(QMainWindow):
             self.close()
 
     def _workers_idle(self) -> bool:
-        return self.worker is None and self.discovery_worker is None and self.filter_worker is None
+        return all(worker is None for worker in (
+            self.worker, self.discovery_worker, self.filter_worker, self.export_worker,
+        ))
 
     def _invalidate_filter(self, tab: str) -> None:
         self._filter_requests.pop(tab, None)
@@ -2484,36 +2545,224 @@ class MainWindow(QMainWindow):
     @Slot(bool)
     def _on_graph_build_state(self, building: bool) -> None:
         self.disc_fit_btn.setEnabled(not building)
-        self.disc_export_btn.setEnabled(not building)
+        self.disc_export_btn.setEnabled(self._can_export() and self._has_displayed_model())
         self.disc_inspect_lbl.setText("Building process graph…" if building else self._graph_summary)
 
+    def _can_export(self) -> bool:
+        return (
+            self.bundle is not None and self.worker is None and self.export_worker is None
+            and not self._closing
+        )
+
+    def _has_displayed_model(self) -> bool:
+        request = self._applied_discovery
+        return (
+            request is not None and request.dataset_generation == self._dataset_generation
+            and self.disc_graph_view.has_exportable_graph
+        )
+
+    def _dataset_export_metadata(self) -> Dict[str, Any]:
+        assert self.bundle is not None
+        overview = self.bundle.overview
+        return {
+            "file_name": self.bundle.file_name,
+            "case_count": int(overview["total_cases"]),
+            "event_count": int(overview["total_events"]),
+            "first_timestamp": overview["min_timestamp"],
+            "last_timestamp": overview["max_timestamp"],
+            "excluded_events": self.bundle.validation.get("quality", {}).get("rejected_events", 0),
+        }
+
+    @staticmethod
+    def _model_export_settings(request: DiscoveryRequest) -> Dict[str, Any]:
+        parameters = request.parameters
+        settings = {
+            "algorithm": parameters.algorithm,
+            "lifecycle": parameters.lifecycle,
+            "top_k_variants": parameters.top_k_variants,
+        }
+        if parameters.algorithm in ("dfg_frequency", "dfg_performance", "heuristics"):
+            settings["min_edge_freq"] = parameters.min_edge_freq
+        if parameters.algorithm == "heuristics":
+            settings["dependency_threshold"] = parameters.dependency_threshold
+        if parameters.algorithm in ("inductive_petri", "inductive_tree"):
+            settings["noise_threshold"] = parameters.noise_threshold
+        return settings
+
+    def _table_export_settings(self, table: SearchableTableWidget) -> Dict[str, Any]:
+        for tables, tab, fields in (
+            ((self.out_cases_table,), "outcome", ("activity", "mode", "lifecycle")),
+            ((self.rw_cases_table, self.rw_evidence_table), "rework",
+             ("activity", "lifecycle", "min_count", "same_resource", "exclude_empty_resource")),
+            ((self.seq_witness_table,), "sequence",
+             ("first_activity", "second_activity", "relation", "lifecycle")),
+            ((self.fs_comp_table, self.fs_slow_cases_table), "duration", ("threshold_days",)),
+        ):
+            if table in tables:
+                applied = self._applied_filter_settings.get(tab, ())
+                settings = dict(zip(fields, applied))
+                if tab == "rework" and applied:
+                    settings["exclude_empty_resource"] = bool(
+                        settings["same_resource"] and settings["exclude_empty_resource"]
+                        and self.bundle is not None and self.bundle.validation["has_resource"]
+                    )
+                return {"source": "interactive_filter", "filter": tab, "settings": settings}
+        if table is self.out_comparison_table:
+            return {"source": "exercise_presets_and_pinned_filters", "settings": "Rules in CSV rows"}
+        if table is self.explorer_trace_table:
+            return {"source": "case_trace", "settings": {"case_id": self._displayed_case_id}}
+        if table is self.disc_table and self._applied_discovery is not None:
+            return {"source": "discovery", "settings": self._model_export_settings(self._applied_discovery)}
+        return {"source": "active_log", "settings": {}}
+
+    @Slot(object)
+    def _export_table_csv(self, table: SearchableTableWidget) -> None:
+        if not self._can_export():
+            return
+        table.apply_search()
+        frame = table.model.dataframe()
+        if frame.empty:
+            QMessageBox.information(self, "Export CSV", "No table rows to export.")
+            return
+        generation = self._dataset_generation
+        choices = {
+            "Visible rows - Exact CSV (*.csv)": (True, False),
+            "Visible rows - Spreadsheet-protected CSV (*.csv)": (True, True),
+            "All rows - Exact CSV (*.csv)": (False, False),
+            "All rows - Spreadsheet-protected CSV (*.csv)": (False, True),
+        }
+        path, option = QFileDialog.getSaveFileName(
+            self, "Export Table to CSV", "analysis_table.csv",
+            ";;".join(choices), next(iter(choices)),
+        )
+        if not path or not self._can_export():
+            return
+        if generation != self._dataset_generation or frame is not table.model.dataframe():
+            QMessageBox.information(self, "Export CSV", "The displayed table changed. Export it again.")
+            return
+        if option not in choices:
+            QMessageBox.information(self, "Export CSV", "Choose a row scope and CSV format to export.")
+            return
+        visible_only, protected = choices[option]
+        if visible_only and not table.proxy.rowCount():
+            QMessageBox.information(self, "Export CSV", "No visible rows. Clear the search or choose All rows.")
+            return
+        positions = table.export_row_order(visible_only)
+        sort_column = table.proxy.sortColumn()
+        metadata = {
+            "report": "table",
+            "table": table.title,
+            "dataset": self._dataset_export_metadata(),
+            **self._table_export_settings(table),
+            "row_scope": "visible_rows" if visible_only else "all_rows",
+            "rows_exported": len(frame) if positions is None else len(positions),
+            "search": table._applied_search,
+            "sort": {
+                "column": str(frame.columns[sort_column]) if sort_column >= 0 else None,
+                "order": "ascending" if table.proxy.sortOrder() == Qt.AscendingOrder else "descending",
+            },
+        }
+
+        def save() -> Path | None:
+            # Table updates replace the frame. Captured indices also survive later proxy changes.
+            snapshot = frame if positions is None else frame.iloc[positions]
+            return export_dataframe_csv(
+                snapshot, path, provenance=metadata, spreadsheet_protected=protected
+            )
+
+        self._start_export(path, save)
+
     def _export_discovery_png(self) -> None:
-        if self.disc_graph_view.is_building:
+        request = self._applied_discovery
+        if not self._can_export() or request is None or not self._has_displayed_model():
             return
         path, _ = QFileDialog.getSaveFileName(
             self,
             "Export Process Model PNG",
-            f"{self.disc_algo_combo.currentData() or 'process_model'}.png",
+            f"{request.parameters.algorithm}.png",
             "PNG Image (*.png)",
         )
-        if path:
-            self.disc_graph_view.export_png(path)
-            QMessageBox.information(self, "Export PNG", f"Saved graph image to:\n{path}")
+        if not path or not self._can_export():
+            return
+        if request is not self._applied_discovery or not self._has_displayed_model():
+            QMessageBox.information(self, "Export PNG", "The displayed model changed. Export it again.")
+            return
+        try:
+            img = self.disc_graph_view.snapshot_png({
+                "report": "process_model",
+                "dataset": self._dataset_export_metadata(),
+                "settings": self._model_export_settings(request),
+            })
+        except (ValueError, OSError) as exc:
+            QMessageBox.critical(self, "Export failed", str(exc))
+            return
+        self._start_export(path, partial(save_png_image, img, path))
 
     def export_all_summary(self) -> None:
-        if self.bundle is None or self.worker is not None or self._closing:
+        bundle = self.bundle
+        if bundle is None or not self._can_export():
             return
-        path, _ = QFileDialog.getSaveFileName(
-            self,
-            "Export Summary Snapshot CSV",
-            "event_log_summary.csv",
-            "CSV Files (*.csv)",
+        rows = build_overall_summary_rows(bundle)
+        metadata = {
+            "report": "exercise_summary",
+            "dataset": self._dataset_export_metadata(),
+            "row_scope": "all_summary_rows",
+            "rows_exported": len(rows),
+            "sections": {
+                "activity_endpoint": "exercise_presets",
+                "rework": "exercise_presets",
+                "sequence": "exercise_preset",
+                "duration": {
+                    "source": "applied_split",
+                    "threshold_days": float(bundle.fast_slow["threshold_days"]),
+                },
+            },
+        }
+        exact = "Exact CSV (*.csv)"
+        protected = "Spreadsheet-protected CSV (*.csv)"
+        path, option = QFileDialog.getSaveFileName(
+            self, "Export Exercise Summary with Applied Duration Split",
+            "event_log_summary.csv", f"{exact};;{protected}", exact,
         )
-        if path:
-            export_summary_csv(self.bundle, path)
-            QMessageBox.information(
-                self, "Export Complete", f"Summary exported to:\n{path}"
-            )
+        if path and option in (exact, protected) and self._can_export():
+            self._start_export(path, partial(
+                export_summary_rows, rows, path, provenance=metadata,
+                spreadsheet_protected=option == protected,
+            ))
+
+    def _start_export(self, path: str, save: Callable[[], Path | None]) -> None:
+        if not self._can_export():
+            return
+        self.export_worker = ExportWorker(path, save, self)
+        self.export_worker.finished.connect(self._on_export_stopped, Qt.QueuedConnection)
+        self.statusBar().showMessage(f"Saving {Path(path).name}…")
+        self._update_job_actions()
+        self.export_worker.start()
+
+    @Slot()
+    def _on_export_stopped(self) -> None:
+        worker = self.export_worker
+        if worker is None or self.sender() is not worker:
+            return
+        self.export_worker = None
+        path, companion, error = worker.destination, worker.companion, worker.error
+        worker.deleteLater()
+        self.statusBar().clearMessage()
+        if self._closing and error is None:
+            self._finish_close_if_idle()
+            return
+        if self._closing:
+            self._closing = False
+            self.tabs.setEnabled(True)
+            self.status_lbl.setText("Export failed.")
+        self._update_job_actions()
+        if error is not None:
+            QMessageBox.critical(self, "Export failed", f"Could not save {path}.\n\n{error}")
+        else:
+            message = f"Saved to:\n{path}"
+            if companion is not None:
+                message += f"\n\nProvenance:\n{companion}"
+            QMessageBox.information(self, "Export complete", message)
 
     def show_about_dialog(self) -> None:
         env = get_environment_info()
