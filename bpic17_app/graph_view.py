@@ -476,11 +476,12 @@ class ProcessGraphView(QGraphicsView):
     def _complete_build(self) -> None:
         self._build_items = None
         self.fit_graph()
-        if self.transform().m11() < 0.65 and self._graph_bounds is not None:
+        if self.transform().m11() < 0.45 and self._graph_bounds is not None:
             self.resetTransform()
-            self.scale(0.65, 0.65)
+            self.scale(0.45, 0.45)
             first_node = next(iter(self._node_items.values()))
-            self.centerOn(first_node)
+            start = first_node.pos()
+            self.centerOn(start + (self._graph_bounds.center() - start) * 0.25)
             self.zoom_changed.emit(self.transform().m11())
         self.build_state_changed.emit(False)
 

@@ -6,10 +6,12 @@ import argparse
 import os
 import sys
 
+from bpic17_app import APP_TITLE
+
 
 def main() -> int:
     parser = argparse.ArgumentParser(
-        description="BPIC17 Desktop Event Log Analyzer (PM4Py + PySide6)"
+        description=APP_TITLE
     )
     parser.add_argument(
         "--xes",

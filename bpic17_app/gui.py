@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import os
 import sys
+from datetime import datetime
 from dataclasses import dataclass
 from functools import partial
 from html import escape
@@ -19,6 +20,7 @@ import pandas as pd
 
 from PySide6.QtCore import (
     QAbstractTableModel,
+    QEvent,
     QModelIndex,
     QRect,
     QSettings,
@@ -31,12 +33,17 @@ from PySide6.QtCore import (
     Signal,
     Slot,
 )
-from PySide6.QtGui import QAction, QCloseEvent, QColor, QFontMetrics, QKeySequence, QResizeEvent, QShortcut
+from PySide6.QtGui import (
+    QAction, QBrush, QCloseEvent, QColor, QFontMetrics, QIcon, QKeySequence, QPainter, QPalette,
+    QResizeEvent, QShortcut,
+)
 from PySide6.QtWidgets import (
     QAbstractItemView,
+    QAbstractSpinBox,
     QApplication,
     QCheckBox,
     QComboBox,
+    QCommonStyle,
     QDoubleSpinBox,
     QFileDialog,
     QFrame,
@@ -51,15 +58,21 @@ from PySide6.QtWidgets import (
     QMessageBox,
     QProgressBar,
     QPushButton,
+    QScrollArea,
     QSpinBox,
     QSizePolicy,
     QSplitter,
     QStackedWidget,
+    QStyle,
+    QStyleOptionFrame,
+    QStyleOptionViewItem,
+    QStyledItemDelegate,
     QTableView,
     QVBoxLayout,
     QWidget,
 )
 
+from bpic17_app import APP_NAME, APP_TAGLINE, APP_TITLE
 from bpic17_app.analyzer import (
     AnalysisBundle,
     analyze_fast_slow,
@@ -78,6 +91,8 @@ from bpic17_app.graph_view import ProcessGraphView, save_png_image
 
 from bpic17_app.theme import DARK, LIGHT, icon, palette, stylesheet, ui_font
 
+
+TRACEON_ASSETS = Path(__file__).parent / "icons"
 
 PAGES = (
     ("Log Overview", "Review log quality, activity frequency, and case durations.", "overview"),
@@ -115,7 +130,23 @@ TABLE_HEADERS = {
     "EventID": "Event ID",
     "OfferID": "Offer ID",
     "EventOrigin": "Event origin",
+    "start_time": "Start time (UTC)",
+    "end_time": "End time (UTC)",
+    "first_timestamp": "First timestamp (UTC)",
+    "second_timestamp": "Second timestamp (UTC)",
 }
+TIMESTAMP_FIELDS = {
+    "timestamp", "time:timestamp", "start_time", "end_time", "first_timestamp", "second_timestamp"
+}
+
+
+def _display_timestamp(value: Any) -> str:
+    if isinstance(value, datetime):
+        return value.strftime("%d %b %Y, %H:%M:%S")
+    try:
+        return datetime.fromisoformat(str(value)).strftime("%d %b %Y, %H:%M:%S")
+    except ValueError:
+        return str(value)
 
 
 class PandasTableModel(QAbstractTableModel):
@@ -130,6 +161,7 @@ class PandasTableModel(QAbstractTableModel):
         super().__init__(parent)
         self._df = df if df is not None else pd.DataFrame()
         self._highlight = highlight_activities or set()
+        self._green_highlight = False
 
     def set_dataframe(
         self,
@@ -145,10 +177,11 @@ class PandasTableModel(QAbstractTableModel):
     def dataframe(self) -> pd.DataFrame:
         return self._df
 
-    def set_highlight_activities(self, activities: Set[str]) -> None:
-        if activities == self._highlight:
+    def set_highlight_activities(self, activities: Set[str], *, green: bool = False) -> None:
+        if activities == self._highlight and green == self._green_highlight:
             return
         self._highlight = activities
+        self._green_highlight = green
         if self.rowCount() and self.columnCount():
             self.dataChanged.emit(
                 self.index(0, 0),
@@ -166,15 +199,19 @@ class PandasTableModel(QAbstractTableModel):
         if not index.isValid():
             return None
         row, col = index.row(), index.column()
-        if role in (Qt.DisplayRole, Qt.EditRole, Qt.TextAlignmentRole):
+        if role in (Qt.DisplayRole, Qt.EditRole, Qt.TextAlignmentRole, Qt.ToolTipRole, Qt.UserRole):
             val = self._df.iat[row, col]
 
         if role == Qt.TextAlignmentRole and isinstance(val, (int, float, np.number)):
             return Qt.AlignRight | Qt.AlignVCenter
 
-        if role == Qt.DisplayRole:
+        if role in (Qt.DisplayRole, Qt.UserRole, Qt.ToolTipRole):
             if pd.isna(val):
                 return ""
+            if role == Qt.ToolTipRole:
+                return str(val)
+            if role == Qt.DisplayRole and self._df.columns[col] in TIMESTAMP_FIELDS:
+                return _display_timestamp(val)
             if isinstance(val, (float, np.floating)):
                 return f"{float(val):,.2f}"
             if isinstance(val, (int, np.integer)):
@@ -195,7 +232,7 @@ class PandasTableModel(QAbstractTableModel):
                 act_val = str(self._df.iat[row, self._df.columns.get_loc("activity")])
                 if act_val in self._highlight:
                     light = getattr(self, "light_theme", False)
-                    if act_val == "O_Accepted":
+                    if self._green_highlight or act_val == "O_Accepted":
                         return QColor("#D1FAE5" if light else "#064E3B")
                     if act_val in ("O_Cancelled", "O_Refused"):
                         return QColor("#FEE2E2" if light else "#7F1D1D")
@@ -429,10 +466,153 @@ class WrappingLayout(QLayout):
         return y + row_height + margins.bottom() - rect.y()
 
 
+class MetricLayout(WrappingLayout):
+    """Distribute the entire row width and measure cards at their actual widths."""
+
+    def _arrange(self, rect: QRect, apply: bool) -> int:
+        items = [item for item in self._items if not item.isEmpty()]
+        if not items or rect.width() <= 0:
+            return 0
+        gap = 12
+        columns = max(1, (rect.width() + gap) // (164 + gap))
+        rows = (len(items) + columns - 1) // columns
+        per_row, extra_rows = divmod(len(items), rows)
+        start, y = 0, rect.y()
+        for row in range(rows):
+            count = per_row + (row < extra_rows)
+            width, extra_pixels = divmod(rect.width() - gap * (count - 1), count)
+            cells = list(zip(items[start:start + count], (
+                width + (column < extra_pixels) for column in range(count)
+            )))
+            height = max(max(96, item.minimumSize().height(), item.heightForWidth(w)) for item, w in cells)
+            if apply:
+                x = rect.x()
+                for item, w in cells:
+                    item.setGeometry(QRect(x, y, w, height))
+                    x += w + gap
+            start += count
+            y += height + gap
+        return y - rect.y() - gap
+
+    def sizeHint(self) -> QSize:
+        return QSize(164, self.heightForWidth(max(720, self.geometry().width())))
+
+
+class FilterLayout(WrappingLayout):
+    """Wrap complete controls and align actions with the inputs on their row."""
+
+    def _arrange(self, rect: QRect, apply: bool) -> int:
+        left, top, right, bottom = self.getContentsMargins()
+        available = max(0, rect.width() - left - right)
+        gap = self.spacing()
+        rows = [[]]
+        used = 0
+        for item in self._items:
+            if item.isEmpty():
+                continue
+            width = min(available, item.sizeHint().width())
+            if rows[-1] and used + gap + width > available:
+                rows.append([])
+                used = 0
+            used += width + (gap if rows[-1] else 0)
+            rows[-1].append((item, width))
+        if len(rows) > 1 and len(rows[-1]) == 1 and len(rows[-2]) > 1:
+            item, width = rows[-1][0]
+            neighbor, neighbor_width = rows[-2][-1]
+            if isinstance(item.widget(), QPushButton) and neighbor_width + gap + width <= available:
+                rows[-1].insert(0, rows[-2].pop())
+        y = rect.y() + top
+        for row in rows:
+            if not row:
+                continue
+            height = max(item.sizeHint().height() for item, _ in row)
+            fields = sum(not isinstance(item.widget(), (QPushButton, QCheckBox)) for item, _ in row)
+            spare = available - sum(width for _, width in row) - gap * (len(row) - 1)
+            grow = min(64, spare // max(1, fields))
+            if apply:
+                x = rect.x() + left
+                for item, width in row:
+                    h = item.sizeHint().height()
+                    if not isinstance(item.widget(), (QPushButton, QCheckBox)):
+                        width += grow
+                    item.setGeometry(QRect(x, y + height - h, width, h))
+                    x += width + gap
+            y += height + gap
+        return max(top, y - rect.y() - gap) + bottom
+
+
+class NumericInput(QFrame):
+    """Keep the native spin editor and put its step controls in a horizontal rail."""
+
+    def __init__(self, spinbox: QSpinBox | QDoubleSpinBox) -> None:
+        super().__init__()
+        self.setObjectName("NumericInput")
+        self.setMinimumHeight(36)
+        self.setLayoutDirection(Qt.LeftToRight)
+        self._spinbox = spinbox
+        spinbox.setFrame(False)
+        spinbox.setButtonSymbols(QAbstractSpinBox.NoButtons)
+        spinbox.setAlignment(Qt.AlignLeft | Qt.AlignVCenter)
+        spinbox.setSizePolicy(QSizePolicy.MinimumExpanding, QSizePolicy.Expanding)
+        editor = spinbox.lineEdit()
+
+        row = QHBoxLayout(self)
+        # Reserve the inset in the outer layout so Qt's spin-box style cannot
+        # change it when it computes the embedded editor's geometry.
+        row.setContentsMargins(1, 1, 1, 1)
+        row.setSpacing(0)
+        row.addSpacing(12)
+        row.addWidget(spinbox, stretch=1)
+        row.addSpacing(12)
+        self.setFocusProxy(spinbox)
+        self._decrement = self._step_button("−", "Decrease", spinbox.stepDown)
+        self._increment = self._step_button("+", "Increase", spinbox.stepUp)
+        self._increment.setProperty("trailingStep", True)
+        row.addWidget(self._decrement)
+        row.addWidget(self._increment)
+
+        spinbox.valueChanged.connect(self._update_steps)
+        spinbox.installEventFilter(self)
+        editor.installEventFilter(self)
+        self._update_steps()
+
+    def _step_button(self, symbol: str, action: str, step: Callable[[], None]) -> QPushButton:
+        button = QPushButton(symbol)
+        button.setObjectName("NumericStep")
+        button.setAccessibleName(f"{action} {self._spinbox.accessibleName()}")
+        button.setFocusPolicy(Qt.NoFocus)
+        button.setFixedWidth(32)
+        button.setSizePolicy(QSizePolicy.Fixed, QSizePolicy.Expanding)
+        button.setAutoRepeat(True)
+        button.pressed.connect(lambda: self._spinbox.setFocus(Qt.MouseFocusReason))
+        button.clicked.connect(step)
+        return button
+
+    def _update_steps(self, *_args) -> None:
+        spinbox = self._spinbox
+        editable = spinbox.isEnabled() and not spinbox.isReadOnly()
+        wrapping = spinbox.wrapping() and spinbox.minimum() < spinbox.maximum()
+        self._decrement.setEnabled(editable and (wrapping or spinbox.value() > spinbox.minimum()))
+        self._increment.setEnabled(editable and (wrapping or spinbox.value() < spinbox.maximum()))
+
+    def eventFilter(self, watched, event) -> bool:
+        if event.type() in (QEvent.FocusIn, QEvent.FocusOut):
+            focused = event.type() == QEvent.FocusIn
+            if self.property("editing") != focused:
+                self.setProperty("editing", focused)
+                self.style().unpolish(self)
+                self.style().polish(self)
+                self.update()
+        elif event.type() in (QEvent.EnabledChange, QEvent.ReadOnlyChange):
+            self._update_steps()
+        return super().eventFilter(watched, event)
+
+
 def _add_labeled_control(layout: QLayout, text: str, control: QWidget) -> QWidget:
     group = QWidget()
-    row = QHBoxLayout(group)
+    row = QVBoxLayout(group)
     row.setContentsMargins(0, 0, 0, 0)
+    row.setSpacing(4)
     label = QLabel(text)
     label.setStyleSheet("font-weight: 600")
     label.setBuddy(control)
@@ -443,7 +623,7 @@ def _add_labeled_control(layout: QLayout, text: str, control: QWidget) -> QWidge
         control.setToolTip(control.currentText())
         control.currentTextChanged.connect(control.setToolTip)
     row.addWidget(label)
-    row.addWidget(control)
+    row.addWidget(NumericInput(control) if isinstance(control, (QSpinBox, QDoubleSpinBox)) else control)
     layout.addWidget(group)
     return group
 
@@ -460,16 +640,17 @@ class KpiCard(QFrame):
     ) -> None:
         super().__init__(parent)
         self.setObjectName("Card")
-        self.setMinimumWidth(130)
-        self.setSizePolicy(QSizePolicy.Preferred, QSizePolicy.Maximum)
+        policy = QSizePolicy(QSizePolicy.Expanding, QSizePolicy.Preferred)
+        policy.setHeightForWidth(True)
+        self.setSizePolicy(policy)
         layout = QVBoxLayout(self)
-        layout.setContentsMargins(10, 8, 10, 8)
-        layout.setSpacing(2)
+        layout.setContentsMargins(14, 12, 14, 12)
+        layout.setSpacing(4)
 
-        self.title_lbl = QLabel(title.title() if title.isupper() else title)
+        self.title_lbl = QLabel(title.capitalize() if title.isupper() else title)
         self.title_lbl.setObjectName("CardTitle")
         self.title_lbl.setWordWrap(True)
-        self.value_lbl = QLabel(value)
+        self.value_lbl = QLabel("—" if value == "-" else value)
         self.value_lbl.setObjectName("CardValue")
         self.value_lbl.setWordWrap(True)
         self.sub_lbl = QLabel(subtitle)
@@ -479,17 +660,218 @@ class KpiCard(QFrame):
         layout.addWidget(self.title_lbl)
         layout.addWidget(self.value_lbl)
         layout.addWidget(self.sub_lbl)
+        layout.addStretch(1)
 
-    def sizeHint(self) -> QSize:
-        return QSize(172, super().sizeHint().height())
+    def heightForWidth(self, width: int) -> int:
+        return self.layout().totalHeightForWidth(width)
 
     def set_metrics(self, value: str, subtitle: str = "") -> None:
+        value = "—" if value == "-" else value
         self.value_lbl.setText(value)
         self.sub_lbl.setText(subtitle)
         self.value_lbl.setToolTip(f"{value}\n{subtitle}".strip())
 
 
-class SearchableTableWidget(QWidget):
+class EmptyState(QWidget):
+    """Compact panel feedback that shares the workbench palette and icons."""
+
+    def __init__(self, symbol: str) -> None:
+        super().__init__()
+        self._symbol = symbol
+        layout = QHBoxLayout(self)
+        layout.setContentsMargins(8, 4, 8, 4)
+        layout.setSpacing(8)
+        self._icon = QLabel()
+        layout.addWidget(self._icon, alignment=Qt.AlignTop)
+        copy = QVBoxLayout()
+        copy.setSpacing(2)
+        self.heading = QLabel()
+        self.heading.setObjectName("EmptyHeading")
+        self.detail = QLabel()
+        self.detail.setProperty("support", True)
+        for label in (self.heading, self.detail):
+            label.setTextFormat(Qt.PlainText)
+            label.setWordWrap(True)
+            copy.addWidget(label)
+        layout.addLayout(copy, 1)
+        layout.setAlignment(copy, Qt.AlignTop)
+
+    def show_message(self, heading: str, detail: str) -> None:
+        self.heading.setText(heading)
+        self.detail.setText(detail)
+        self.detail.setVisible(bool(detail))
+
+    def set_theme(self, colors) -> None:
+        self._icon.setPixmap(icon(self._symbol, colors).pixmap(18, 18))
+
+
+class TableToolbar(WrappingLayout):
+    """Keep search and count on the left, with table actions on the right."""
+
+    def __init__(self, *, inline_title: bool = False) -> None:
+        super().__init__()
+        self.search_index = int(inline_title)
+
+    def _arrange(self, rect: QRect, apply: bool) -> int:
+        items = [item for item in self._items if not item.isEmpty()]
+        widths = [item.sizeHint().width() for item in items]
+        spare = rect.width() - sum(widths) - self.spacing() * (len(items) - 1)
+        if len(items) < 2 or spare < 0:
+            return super()._arrange(rect, apply)
+        growth = min(spare, max(0, 260 - widths[self.search_index]))
+        widths[self.search_index] += growth
+        height = max(item.sizeHint().height() for item in items)
+        x = rect.x()
+        if apply:
+            for index, (item, width) in enumerate(zip(items, widths)):
+                if index == self.search_index + 2:
+                    x += spare - growth
+                h = item.sizeHint().height()
+                item.setGeometry(QRect(x, rect.y() + (height - h) // 2, width, h))
+                x += width + self.spacing()
+        return height
+
+
+class ComparisonSplitter(QSplitter):
+    """Size the initial comparison pane to its content and honor manual drags."""
+
+    def __init__(self) -> None:
+        super().__init__(Qt.Vertical)
+        self.manual = False
+        self.splitterMoved.connect(self._user_resized)
+
+    def _user_resized(self, *_args) -> None:
+        self.manual = True
+
+    def resizeEvent(self, event: QResizeEvent) -> None:
+        super().resizeEvent(event)
+        self.fit_comparison()
+
+    def fit_comparison(self) -> None:
+        if self.manual or self.count() != 2 or self.height() < 1:
+            return
+        comparison = self.widget(0)
+        chrome = comparison.minimumSizeHint().height()
+        rows = comparison.proxy.rowCount()
+        header = comparison.table.horizontalHeader().sizeHint().height() if rows else 0
+        scrollbar = comparison.table.horizontalScrollBar().sizeHint().height() if rows else 0
+        row = comparison.table.verticalHeader().defaultSectionSize() if rows else 34
+        available = max(0, self.height() - self.handleWidth())
+        preferred = chrome + header + scrollbar + row * max(1, rows)
+        cap = max(chrome + header + scrollbar + row, round(available * 0.29))
+        height = min(preferred, cap, max(0, available - self.widget(1).minimumSizeHint().height()))
+        self.setSizes([height, available - height])
+
+
+class WorkspaceViewport(QScrollArea):
+    """Fit to the viewport, scrolling only below the content's minimum height."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.setFrameShape(QFrame.NoFrame)
+        self.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        self.content = QWidget()
+        self.content.setObjectName("AnalysisScrollContent")
+        self._resize_timer = QTimer(self)
+        self._resize_timer.setSingleShot(True)
+        self._resize_timer.timeout.connect(self._fit_content)
+        self.content.installEventFilter(self)
+        self.viewport().installEventFilter(self)
+        self.setWidget(self.content)
+
+    def resizeEvent(self, event: QResizeEvent) -> None:
+        super().resizeEvent(event)
+        self._fit_content()
+
+    def showEvent(self, event) -> None:
+        super().showEvent(event)
+        self._fit_content()
+
+    def eventFilter(self, watched, event) -> bool:
+        if watched is self.content and event.type() == QEvent.LayoutRequest:
+            self._resize_timer.start(0)
+        elif watched is self.viewport() and event.type() == QEvent.Resize:
+            self._resize_timer.start(0)
+        return super().eventFilter(watched, event)
+
+    def _fit_content(self) -> None:
+        layout = self.content.layout()
+        if layout is None:
+            return
+        size = self.viewport().size()
+        height = max(size.height(), layout.minimumHeightForWidth(size.width()), layout.minimumSize().height())
+        target = QSize(size.width(), height)
+        if self.content.size() != target:
+            self.content.resize(target)
+
+
+class TableSearchField(QLineEdit):
+    """Draw a passive search icon without changing the native editor or clear button."""
+
+    ICON_SIZE = 16
+    ICON_GAP = 8
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.setObjectName("TableSearch")
+        self._icon = QIcon()
+        self._update_icon_margin()
+
+    def set_search_icon(self, search_icon: QIcon) -> None:
+        self._icon = search_icon
+        self.update()
+
+    def _update_icon_margin(self) -> None:
+        reserved = self.ICON_SIZE + self.ICON_GAP
+        if self.isRightToLeft():
+            self.setTextMargins(0, 0, reserved, 0)
+        else:
+            self.setTextMargins(reserved, 0, 0, 0)
+
+    def changeEvent(self, event) -> None:
+        super().changeEvent(event)
+        if event.type() == QEvent.LayoutDirectionChange:
+            self._update_icon_margin()
+
+    def paintEvent(self, event) -> None:
+        super().paintEvent(event)
+        option = QStyleOptionFrame()
+        self.initStyleOption(option)
+        content = self.style().subElementRect(QStyle.SE_LineEditContents, option, self)
+        icon_box = QStyle.alignedRect(
+            self.layoutDirection(), Qt.AlignLeading | Qt.AlignVCenter,
+            QSize(self.ICON_SIZE, self.ICON_SIZE), content,
+        )
+        painter = QPainter(self)
+        mode = QIcon.Normal if self.isEnabled() else QIcon.Disabled
+        self._icon.paint(painter, icon_box, Qt.AlignCenter, mode)
+        painter.end()
+
+
+class TraceHighlightDelegate(QStyledItemDelegate):
+    """Paint semantic trace colors independently from the table item stylesheet."""
+
+    def __init__(self, parent: QTableView) -> None:
+        super().__init__(parent)
+        self._highlight_style = QCommonStyle()
+        self._highlight_style.setParent(self)
+
+    def paint(self, painter, option, index) -> None:
+        color = index.data(Qt.BackgroundRole)
+        if not isinstance(color, QColor):
+            super().paint(painter, option, index)
+            return
+        highlight = QStyleOptionViewItem(option)
+        self.initStyleOption(highlight, index)
+        highlight.backgroundBrush = QBrush(color)
+        colors = highlight.palette
+        colors.setColor(QPalette.Highlight, color)
+        colors.setColor(QPalette.HighlightedText, colors.color(QPalette.Text))
+        highlight.palette = colors
+        self._highlight_style.drawControl(QStyle.CE_ItemViewItem, highlight, painter)
+
+
+class SearchableTableWidget(QFrame):
     """Reusable table view with debounced search, row count, and CSV export."""
 
     case_selected = Signal(str)
@@ -504,25 +886,32 @@ class SearchableTableWidget(QWidget):
         parent: Optional[QWidget] = None,
         *,
         case_id_only: bool = False,
+        inline_title: bool = False,
     ) -> None:
         super().__init__(parent)
         self.title = title
+        self.setObjectName("AnalysisPanel")
         layout = QVBoxLayout(self)
-        layout.setContentsMargins(0, 0, 0, 0)
+        layout.setContentsMargins(12, 8, 12, 8)
         layout.setSpacing(6)
 
-        header_row = WrappingLayout()
+        header_row = TableToolbar(inline_title=inline_title)
+        self.toolbar_layout = header_row
         header_row.setContentsMargins(0, 0, 0, 0)
         self.title_lbl = QLabel(title)
         self.title_lbl.setObjectName("SectionTitle")
         self.title_lbl.setWordWrap(True)
-        self.search_input = QLineEdit()
+        self.search_input = TableSearchField()
         self.search_input.setPlaceholderText("Search case IDs…" if case_id_only else "Search rows…")
         self.search_input.setAccessibleName(f"Search {title}")
         self.search_input.setClearButtonEnabled(True)
+        self.search_input.setMinimumWidth(104)
         self.count_lbl = QLabel("0 rows")
 
-        layout.addWidget(self.title_lbl)
+        if inline_title:
+            header_row.addWidget(self.title_lbl)
+        else:
+            layout.addWidget(self.title_lbl)
         header_row.addWidget(self.search_input)
         header_row.addWidget(self.count_lbl)
 
@@ -548,6 +937,7 @@ class SearchableTableWidget(QWidget):
         self.proxy.setFilterCaseSensitivity(Qt.CaseInsensitive)
         self.proxy.setFilterKeyColumn(0 if case_id_only else -1)
         self.proxy.setSortRole(Qt.EditRole)
+        self.proxy.setFilterRole(Qt.UserRole)
 
         self.table = QTableView()
         self.table.setAccessibleName(title)
@@ -580,7 +970,17 @@ class SearchableTableWidget(QWidget):
         self._search_timer.timeout.connect(self.apply_search)
         self.search_input.textChanged.connect(self._on_search_changed)
         self.search_input.returnPressed.connect(self.apply_search)
-        layout.addWidget(self.table, stretch=1)
+        self.empty_state = EmptyState("filter")
+        self.empty_context = ("No results yet", "Apply or adjust the current settings.")
+        self._export_allowed = True
+        self._interaction_allowed = True
+        self._body = QStackedWidget()
+        self._body.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Ignored)
+        self._body.addWidget(self.table)
+        self._body.addWidget(self.empty_state)
+        layout.addWidget(self._body, stretch=1)
+        self.table.selectionModel().selectionChanged.connect(self._update_inspect)
+        self._update_count()
 
     def set_dataframe(
         self,
@@ -611,7 +1011,9 @@ class SearchableTableWidget(QWidget):
                 s = f"{float(val):,.2f}" if isinstance(val, (float, np.floating)) else (
                     f"{int(val):,}" if isinstance(val, (int, np.integer)) else str(val)
                 )
-                w = fm.horizontalAdvance(s[:48]) + 24
+                if col_name in TIMESTAMP_FIELDS:
+                    s = _display_timestamp(val)
+                w = fm.horizontalAdvance(s[:48]) + 26
                 if w > max_w:
                     max_w = w
             self.table.setColumnWidth(col_idx, max(80, min(320, max_w)))
@@ -683,6 +1085,18 @@ class SearchableTableWidget(QWidget):
         self.count_lbl.setText(
             "No matching rows" if total and not shown else f"{shown:,} / {total:,} rows"
         )
+        message = ("No matching rows", "Clear the search or try another term.") if total else self.empty_context
+        self.empty_state.show_message(*message)
+        self._body.setCurrentWidget(self.table if shown else self.empty_state)
+        self.search_input.setEnabled(bool(total))
+        self.export_btn.setEnabled(self._export_allowed and bool(total))
+        self._update_inspect()
+
+    def _update_inspect(self, *_args) -> None:
+        if self.inspect_btn is not None:
+            self.inspect_btn.setEnabled(
+                self._interaction_allowed and self.get_selected_case_id(allow_first=False) is not None
+            )
 
     def get_selected_case_id(self, *, allow_first: bool = True) -> Optional[str]:
         df = self.model.dataframe()
@@ -759,7 +1173,9 @@ class MainWindow(QMainWindow):
     ) -> None:
         super().__init__()
         self._adaptive_splitters: List[QSplitter] = []
-        self.setWindowTitle("PM4Py Process Mining & Event Log Explorer")
+        self.setWindowTitle(APP_TITLE)
+        self._traceon_icon = QIcon(str(TRACEON_ASSETS / "traceon-standalone.png"))
+        self.setWindowIcon(self._traceon_icon)
         self.resize(1380, 860)
         self._settings = settings
         self._application_theme = application_theme
@@ -777,6 +1193,7 @@ class MainWindow(QMainWindow):
         self._filter_status_labels: Dict[str, QLabel] = {}
         self._preserve_settings_on_import = False
         self._closing = False
+        self._initial_import_error = False
         self._dataset_generation = 0
         self._discovery_request_id = 0
         self._pending_discovery: Optional[DiscoveryRequest] = None
@@ -801,6 +1218,7 @@ class MainWindow(QMainWindow):
         self._apply_theme()
         self._refresh_navigation()
         self._update_job_actions()
+        self.open_btn.setFocus(Qt.OtherFocusReason)
 
         if initial_xes and os.path.isfile(initial_xes):
             self.start_analysis(initial_xes)
@@ -843,18 +1261,29 @@ class MainWindow(QMainWindow):
         self.sidebar = QFrame()
         self.sidebar.setObjectName("Sidebar")
         rail = QVBoxLayout(self.sidebar)
-        rail.setContentsMargins(8, 12, 8, 12)
+        rail.setContentsMargins(12, 12, 12, 12)
         rail.setSpacing(4)
         self.sidebar_btn = QPushButton()
+        self.sidebar_btn.setObjectName("SidebarToggle")
         self.sidebar_btn.setToolTip("Toggle navigation sidebar")
         self.sidebar_btn.setAccessibleName("Toggle navigation sidebar")
+        self.sidebar_btn.setFocusPolicy(Qt.TabFocus)
         self.sidebar_btn.clicked.connect(self._toggle_sidebar)
-        rail.addWidget(self.sidebar_btn, alignment=Qt.AlignLeft)
 
-        self.brand = QLabel("PM4Py")
+        self.brand = QLabel(APP_NAME)
         self.brand.setObjectName("Brand")
-        self.brand.setToolTip(self.windowTitle())
-        rail.addWidget(self.brand)
+        self.brand.setAccessibleName(APP_NAME)
+        self.brand.setToolTip(APP_TAGLINE)
+        self.brand.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
+        self._brand_logos = {
+            theme: QIcon(str(TRACEON_ASSETS / f"traceon-{theme}.png"))
+            for theme in ("light", "dark")
+        }
+        brand_row = QHBoxLayout()
+        brand_row.setSpacing(8)
+        brand_row.addWidget(self.brand, stretch=1)
+        brand_row.addWidget(self.sidebar_btn)
+        rail.addLayout(brand_row)
         self.dataset_card = QFrame()
         self.dataset_card.setObjectName("DatasetCard")
         dataset_layout = QVBoxLayout(self.dataset_card)
@@ -867,6 +1296,9 @@ class MainWindow(QMainWindow):
         self.dataset_detail = QLabel("Open an XES event log")
         self.dataset_detail.setProperty("support", True)
         self.dataset_detail.setWordWrap(True)
+        dataset_heading = QLabel("Active dataset")
+        dataset_heading.setProperty("support", True)
+        dataset_layout.addWidget(dataset_heading)
         dataset_layout.addWidget(self.file_lbl)
         dataset_layout.addWidget(self.dataset_detail)
         rail.addWidget(self.dataset_card)
@@ -889,7 +1321,9 @@ class MainWindow(QMainWindow):
                 button.setCheckable(True)
                 button.setAutoExclusive(True)
                 button.setAccessibleName(title)
+                button.setFocusPolicy(Qt.TabFocus)
                 button.setToolTip(title)
+                button.setIconSize(QSize(18, 18))
                 button.clicked.connect(lambda checked, page=index: self.tabs.setCurrentIndex(page))
                 self._nav_buttons[index] = button
                 rail.addWidget(button)
@@ -908,11 +1342,15 @@ class MainWindow(QMainWindow):
         if compact == getattr(self, "_sidebar_is_compact", None):
             return
         self._sidebar_is_compact = compact
-        self.sidebar.setFixedWidth(60 if compact else 232)
+        self.sidebar.setFixedWidth(60 if compact else 248)
         for widget in (self.brand, self.dataset_card, *self._nav_groups):
             widget.setVisible(not compact)
         for index, button in self._nav_buttons.items():
-            button.setText("" if compact else PAGES[index][0].replace("&", "&&"))
+            title = PAGES[index][0]
+            label = "Duration & Prevalence" if index == 4 else title
+            button.setText("" if compact else label.replace("&", "&&"))
+            button.setToolTip(title if compact or label != title else "")
+        self._update_sidebar_branding()
         self._update_theme_button()
 
     def _update_page_header(self, index: int) -> None:
@@ -920,6 +1358,14 @@ class MainWindow(QMainWindow):
         self.page_title.setText(title)
         self.page_context.setText(context)
         self._nav_buttons[index].setChecked(True)
+
+    @staticmethod
+    def _scrollable_page_layout(page: QWidget) -> QVBoxLayout:
+        viewport = WorkspaceViewport()
+        outer = QVBoxLayout(page)
+        outer.setContentsMargins(0, 0, 0, 0)
+        outer.addWidget(viewport)
+        return QVBoxLayout(viewport.content)
 
     def _toggle_theme(self) -> None:
         self._theme_name = "light" if self._theme_name == "dark" else "dark"
@@ -944,14 +1390,31 @@ class MainWindow(QMainWindow):
         target.setStyleSheet(stylesheet(colors))
         for index, button in self._nav_buttons.items():
             button.setIcon(icon(PAGES[index][2], colors))
-        self.sidebar_btn.setIcon(icon("sidebar", colors))
-        self.theme_btn.setIcon(icon("theme", colors))
+        self._update_sidebar_branding()
+        self.theme_btn.setIcon(icon("sun" if self._theme_name == "dark" else "theme", colors))
         self._update_theme_button()
         self.disc_graph_view.set_theme(colors)
         self._style_duration_chart()
+        search_icon = icon("search", colors)
         for table in self._search_tables:
+            table.search_input.set_search_icon(search_icon)
             table.model.light_theme = colors is LIGHT
             table.table.viewport().update()
+        for placeholder in self.findChildren(EmptyState):
+            placeholder.set_theme(colors)
+
+    def _update_sidebar_branding(self) -> None:
+        compact = getattr(self, "_sidebar_is_compact", False)
+        if compact:
+            self.sidebar_btn.setIcon(self._traceon_icon)
+            self.sidebar_btn.setIconSize(QSize(28, 28))
+            self.sidebar_btn.setToolTip("Expand Traceon sidebar")
+        else:
+            logo = self._brand_logos["light" if self._theme_name == "light" else "dark"]
+            self.brand.setPixmap(logo.pixmap(QSize(180, 70), self.brand.devicePixelRatioF()))
+            self.sidebar_btn.setIcon(icon("sidebar", self._colors))
+            self.sidebar_btn.setIconSize(QSize(16, 16))
+            self.sidebar_btn.setToolTip("Collapse Traceon sidebar")
 
     def _restore_preferences(self) -> None:
         if self._settings is None:
@@ -960,6 +1423,10 @@ class MainWindow(QMainWindow):
         if geometry is not None:
             self.restoreGeometry(geometry)
         for index, splitter in enumerate(self.findChildren(QSplitter)):
+            if isinstance(splitter, ComparisonSplitter):
+                splitter.manual = self._settings.value("comparison/manual", False, type=bool)
+                if not splitter.manual:
+                    continue
             for orientation in ("horizontal", "vertical"):
                 sizes = self._settings.value(f"splitters/{index}/{orientation}")
                 if sizes:
@@ -985,6 +1452,10 @@ class MainWindow(QMainWindow):
         self._settings.setValue("window/geometry", self.saveGeometry())
         self._settings.setValue("sidebar/collapsed", self._sidebar_collapsed)
         for index, splitter in enumerate(self.findChildren(QSplitter)):
+            if isinstance(splitter, ComparisonSplitter):
+                self._settings.setValue("comparison/manual", splitter.manual)
+                if not splitter.manual:
+                    continue
             splitter.setProperty(self._splitter_orientation(splitter), splitter.sizes())
             for orientation in ("horizontal", "vertical"):
                 sizes = splitter.property(orientation)
@@ -1002,7 +1473,7 @@ class MainWindow(QMainWindow):
         self._build_sidebar(shell)
         content = QWidget()
         root_layout = QVBoxLayout(content)
-        root_layout.setContentsMargins(16, 12, 16, 12)
+        root_layout.setContentsMargins(24, 16, 24, 16)
         root_layout.setSpacing(8)
         shell.addWidget(content, stretch=1)
 
@@ -1010,7 +1481,7 @@ class MainWindow(QMainWindow):
         top_frame = QFrame()
         top_frame.setObjectName("Toolbar")
         top_bar = WrappingLayout(top_frame)
-        top_bar.setContentsMargins(10, 6, 10, 6)
+        top_bar.setContentsMargins(12, 8, 12, 8)
 
         self.open_btn = QPushButton("Open XES File...")
         self.open_btn.setProperty("primary", True)
@@ -1049,6 +1520,7 @@ class MainWindow(QMainWindow):
         top_bar.addWidget(self.export_summary_btn)
         self.statusBar().addWidget(self.status_lbl, 1)
         self.statusBar().addPermanentWidget(self.progress_bar)
+        self.about_btn.setProperty("tertiary", True)
         top_bar.addWidget(self.about_btn)
 
         root_layout.addWidget(top_frame)
@@ -1063,7 +1535,7 @@ class MainWindow(QMainWindow):
         self.tabs = QStackedWidget()
         # Let each page adapt after the window resizes. Hidden pages can have
         # wider minimum-size hints than the page the user is working on.
-        self.tabs.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Expanding)
+        self.tabs.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Ignored)
         root_layout.addWidget(self.tabs, stretch=1)
 
         self._build_tab_overview()
@@ -1126,6 +1598,8 @@ class MainWindow(QMainWindow):
     def _build_tab_overview(self) -> None:
         tab = QWidget()
         layout = QVBoxLayout(tab)
+        layout.setContentsMargins(0, 8, 0, 0)
+        layout.setSpacing(12)
 
         self.validation_banner = QLabel(
             "<b>Dataset Metadata:</b> Load an XES event log to view detected attributes, lifecycle states, activity coverage, and case durations."
@@ -1140,7 +1614,7 @@ class MainWindow(QMainWindow):
         layout.addWidget(details, alignment=Qt.AlignLeft)
         layout.addWidget(self.validation_banner)
 
-        cards_row = WrappingLayout()
+        cards_row = MetricLayout()
         self.ov_card_cases = KpiCard("TOTAL CASES", "-", "Unique process instances")
         self.ov_card_events = KpiCard("TOTAL EVENTS", "-", "Events across log")
         self.ov_card_mean_ct = KpiCard("MEAN CYCLE TIME", "-", "Days (unfiltered traces)")
@@ -1157,6 +1631,7 @@ class MainWindow(QMainWindow):
         layout.addLayout(cards_row)
 
         splitter = QSplitter(Qt.Horizontal)
+        splitter.setHandleWidth(12)
         self.ov_activity_table = SearchableTableWidget(
             "Activity Frequency & Case Coverage"
         )
@@ -1168,7 +1643,7 @@ class MainWindow(QMainWindow):
 
         splitter.addWidget(self.ov_activity_table)
         splitter.addWidget(self.ov_cases_table)
-        splitter.setSizes([560, 760])
+        splitter.setSizes([528, 792])
         self._adaptive_splitters.append(splitter)
         layout.addWidget(splitter, stretch=1)
 
@@ -1179,12 +1654,15 @@ class MainWindow(QMainWindow):
     # ------------------------------------------------------------------
     def _build_tab_outcome_filter(self) -> None:
         tab = QWidget()
-        layout = QVBoxLayout(tab)
+        layout = self._scrollable_page_layout(tab)
+        layout.setContentsMargins(0, 8, 0, 0)
+        layout.setSpacing(12)
 
         fbar = QFrame()
         fbar.setObjectName("FilterBar")
-        flayout = WrappingLayout(fbar)
-        flayout.setContentsMargins(10, 6, 10, 6)
+        flayout = FilterLayout(fbar)
+        flayout.setContentsMargins(12, 10, 12, 10)
+        flayout.setSpacing(12)
 
         self.out_mode_combo = QComboBox()
         self.out_mode_combo.addItem("Contains Activity (≥ 1 in trace)", "contains")
@@ -1201,22 +1679,21 @@ class MainWindow(QMainWindow):
         _add_labeled_control(flayout, "&Lifecycle:", self.out_lifecycle_combo)
 
         self.out_apply_btn = QPushButton("Apply Filter")
+        self.out_apply_btn.setProperty("primary", True)
         self.out_apply_btn.clicked.connect(self.apply_outcome_filter)
         flayout.addWidget(self.out_apply_btn)
 
         self.out_pin_btn = QPushButton("Pin to Comparison")
         self.out_pin_btn.setObjectName("SecondaryBtn")
         self.out_pin_btn.clicked.connect(self.pin_current_outcome_filter)
-        flayout.addWidget(self.out_pin_btn)
 
         self.out_reset_pins_btn = QPushButton("Reset Comparison")
         self.out_reset_pins_btn.setObjectName("SecondaryBtn")
         self.out_reset_pins_btn.clicked.connect(self.reset_outcome_comparison)
-        flayout.addWidget(self.out_reset_pins_btn)
 
         layout.addWidget(fbar)
 
-        cards_row = WrappingLayout()
+        cards_row = MetricLayout()
         self._add_filter_status(layout, "outcome")
         self.out_card_rule = KpiCard("ACTIVE FILTER RULE", "-", "Select rule & activity above")
         self.out_card_cases = KpiCard("MATCHING CASES", "-", "Cases matching rule")
@@ -1231,20 +1708,27 @@ class MainWindow(QMainWindow):
             cards_row.addWidget(c)
         layout.addLayout(cards_row)
 
-        splitter = QSplitter(Qt.Horizontal)
+        splitter = ComparisonSplitter()
+        splitter.setHandleWidth(12)
         self.out_comparison_table = SearchableTableWidget(
-            "Filter Comparison Table (Click 'Pin to Comparison' to add custom rules)"
+            "Filter Comparison", inline_title=True
         )
+        comparison_tools = self.out_comparison_table.toolbar_layout
+        comparison_tools.addWidget(self.out_pin_btn)
+        comparison_tools.addWidget(self.out_reset_pins_btn)
         self.out_cases_table = SearchableTableWidget(
             "Matching Cases for Active Filter",
             enable_inspect_btn=True,
         )
-        self.out_cases_table.case_selected.connect(self.open_case_in_explorer)
+        self.out_cases_table.case_selected.connect(
+            lambda case_id: self.open_case_in_explorer(case_id, filter_tab="outcome")
+        )
 
         splitter.addWidget(self.out_comparison_table)
         splitter.addWidget(self.out_cases_table)
-        splitter.setSizes([240, 420])
-        self._adaptive_splitters.append(splitter)
+        self.out_comparison_table.model.modelReset.connect(
+            lambda: QTimer.singleShot(0, splitter.fit_comparison)
+        )
         layout.addWidget(splitter, stretch=1)
 
         self.tabs.addWidget(tab)
@@ -1255,11 +1739,14 @@ class MainWindow(QMainWindow):
     def _build_tab_rework_filter(self) -> None:
         tab = QWidget()
         layout = QVBoxLayout(tab)
+        layout.setContentsMargins(0, 8, 0, 0)
+        layout.setSpacing(12)
 
         fbar = QFrame()
         fbar.setObjectName("FilterBar")
-        flayout = WrappingLayout(fbar)
-        flayout.setContentsMargins(10, 6, 10, 6)
+        flayout = FilterLayout(fbar)
+        flayout.setContentsMargins(12, 10, 12, 10)
+        flayout.setSpacing(12)
 
         self.rw_activity_combo = QComboBox()
         _add_labeled_control(flayout, "&Activity:", self.rw_activity_combo)
@@ -1287,12 +1774,13 @@ class MainWindow(QMainWindow):
         flayout.addWidget(self.rw_exclude_empty_chk)
 
         self.rw_apply_btn = QPushButton("Apply Filter")
+        self.rw_apply_btn.setProperty("primary", True)
         self.rw_apply_btn.clicked.connect(self.apply_rework_filter)
         flayout.addWidget(self.rw_apply_btn)
 
         layout.addWidget(fbar)
 
-        cards_row = WrappingLayout()
+        cards_row = MetricLayout()
         self._add_filter_status(layout, "rework")
         self.rw_card_cases = KpiCard("MATCHING CASES", "-", "Cases meeting repetition rule")
         self.rw_card_share = KpiCard("CASE SHARE (%)", "-", "Matching / Total Cases")
@@ -1308,11 +1796,14 @@ class MainWindow(QMainWindow):
         layout.addLayout(cards_row)
 
         splitter = QSplitter(Qt.Horizontal)
+        splitter.setHandleWidth(12)
         self.rw_cases_table = SearchableTableWidget(
             "Qualifying Cases (Double-click to Inspect in Case Explorer)",
             enable_inspect_btn=True,
         )
-        self.rw_cases_table.case_selected.connect(self.open_case_in_explorer)
+        self.rw_cases_table.case_selected.connect(
+            lambda case_id: self.open_case_in_explorer(case_id, filter_tab="rework")
+        )
 
         self.rw_evidence_table = SearchableTableWidget(
             "Supporting Event Evidence (Exact Matching Occurrences)"
@@ -1320,7 +1811,7 @@ class MainWindow(QMainWindow):
 
         splitter.addWidget(self.rw_cases_table)
         splitter.addWidget(self.rw_evidence_table)
-        splitter.setSizes([340, 280])
+        splitter.setSizes([528, 792])
         self._adaptive_splitters.append(splitter)
         layout.addWidget(splitter, stretch=1)
 
@@ -1332,11 +1823,14 @@ class MainWindow(QMainWindow):
     def _build_tab_sequence_filter(self) -> None:
         tab = QWidget()
         layout = QVBoxLayout(tab)
+        layout.setContentsMargins(0, 8, 0, 0)
+        layout.setSpacing(12)
 
         fbar = QFrame()
         fbar.setObjectName("FilterBar")
-        flayout = WrappingLayout(fbar)
-        flayout.setContentsMargins(10, 6, 10, 6)
+        flayout = FilterLayout(fbar)
+        flayout.setContentsMargins(12, 10, 12, 10)
+        flayout.setSpacing(12)
 
         self.seq_first_combo = QComboBox()
         _add_labeled_control(flayout, "&First Activity (A):", self.seq_first_combo)
@@ -1363,16 +1857,17 @@ class MainWindow(QMainWindow):
         _add_labeled_control(flayout, "&Lifecycle:", self.seq_lifecycle_combo)
 
         self.seq_apply_btn = QPushButton("Apply Sequence Filter")
+        self.seq_apply_btn.setProperty("primary", True)
         self.seq_apply_btn.clicked.connect(self.apply_sequence_filter)
         flayout.addWidget(self.seq_apply_btn)
 
         layout.addWidget(fbar)
 
-        cards_row = WrappingLayout()
+        cards_row = MetricLayout()
         self._add_filter_status(layout, "sequence")
         self.seq_card_ans = KpiCard("PATTERN DETECTED?", "-", "Sequence occurrence in log")
-        self.seq_card_count = KpiCard("MATCHING CASES (NUMERATOR)", "-", "Cases matching A → B")
-        self.seq_card_denom = KpiCard("TOTAL CASES (DENOMINATOR)", "-", "Active log cases")
+        self.seq_card_count = KpiCard("MATCHING CASES", "-", "Cases matching A → B")
+        self.seq_card_denom = KpiCard("TOTAL CASES", "-", "Active log cases")
         self.seq_card_pct = KpiCard("PERCENTAGE OF CASES", "-", "Matched / Total × 100%")
         for c in (
             self.seq_card_ans,
@@ -1387,7 +1882,9 @@ class MainWindow(QMainWindow):
             "Witness Pairs (Steps and Events Between in the Full Trace)",
             enable_inspect_btn=True,
         )
-        self.seq_witness_table.case_selected.connect(self.open_case_in_explorer)
+        self.seq_witness_table.case_selected.connect(
+            lambda case_id: self.open_case_in_explorer(case_id, filter_tab="sequence")
+        )
         layout.addWidget(self.seq_witness_table, stretch=1)
 
         self.tabs.addWidget(tab)
@@ -1398,20 +1895,16 @@ class MainWindow(QMainWindow):
     def _build_tab_fast_slow(self) -> None:
         tab = QWidget()
         self.duration_tab = tab
-        layout = QVBoxLayout(tab)
+        layout = self._scrollable_page_layout(tab)
+        layout.setContentsMargins(0, 8, 0, 0)
+        layout.setSpacing(12)
 
         fbar = QFrame()
         fbar.setObjectName("FilterBar")
         duration_controls = QVBoxLayout(fbar)
         duration_controls.setContentsMargins(10, 6, 10, 6)
 
-        banner = QLabel(
-            "<b>Cycle Time Distribution & Fast / Slow Case Comparison:</b> "
-            "Compare the share of cases containing each activity below and at or above the duration threshold."
-        )
-        banner.setWordWrap(True)
-        duration_controls.addWidget(banner)
-        top_row = WrappingLayout()
+        top_row = FilterLayout()
         top_row.setContentsMargins(0, 0, 0, 0)
         duration_controls.addLayout(top_row)
 
@@ -1422,17 +1915,18 @@ class MainWindow(QMainWindow):
         _add_labeled_control(top_row, "Slow Case &Threshold (days):", self.threshold_spin)
 
         self.recalc_fs_btn = QPushButton("Apply Split")
+        self.recalc_fs_btn.setProperty("primary", True)
         self.recalc_fs_btn.clicked.connect(self._recalculate_fast_slow)
         top_row.addWidget(self.recalc_fs_btn)
         layout.addWidget(fbar)
 
-        cards_row = WrappingLayout()
+        cards_row = MetricLayout()
         self._add_filter_status(layout, "duration")
         self.cfs_fast = KpiCard("FAST CASES (< THRESHOLD)", "-", "Below threshold")
         self.cfs_slow = KpiCard("SLOW CASES (≥ THRESHOLD)", "-", "At or above threshold")
         self.cfs_slow_max = KpiCard("SLOW MEAN / MAX DURATION", "-", "Cycle time in days")
         self.cfs_slow_end_cancel = KpiCard(
-            "SLOW CASES ENDING W/ O_Cancelled", "-", "Canceled endpoint comparison"
+            "Slow cases ending in O_Cancelled", "-", "Canceled endpoint comparison"
         )
         for c in (
             self.cfs_fast,
@@ -1444,22 +1938,33 @@ class MainWindow(QMainWindow):
         layout.addLayout(cards_row)
 
         splitter = QSplitter(Qt.Horizontal)
+        splitter.setHandleWidth(12)
 
         chart_frame = QFrame()
-        chart_frame.setObjectName("Card")
+        chart_frame.setObjectName("AnalysisPanel")
         chart_layout = QVBoxLayout(chart_frame)
-        self.fs_fig = Figure(figsize=(6, 4.5), dpi=100)
+        chart_layout.setContentsMargins(12, 12, 12, 12)
+        self.fs_fig = Figure(figsize=(6, 4.5), dpi=100, layout="constrained")
         self.fs_canvas = FigureCanvas(self.fs_fig)
         self.fs_canvas.setAccessibleName("Duration histogram and activity prevalence")
-        chart_layout.addWidget(self.fs_canvas)
+        self.fs_canvas.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Ignored)
+        self.fs_canvas.setMinimumHeight(180)
+        self.fs_empty_state = EmptyState("duration")
+        self.fs_empty_state.show_message("No event log loaded", "Open an XES or XES.GZ file to view case durations.")
+        self.fs_chart_body = QStackedWidget()
+        self.fs_chart_body.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Ignored)
+        self.fs_chart_body.addWidget(self.fs_empty_state)
+        self.fs_chart_body.addWidget(self.fs_canvas)
+        chart_layout.addWidget(self.fs_chart_body)
         splitter.addWidget(chart_frame)
 
         right_splitter = QSplitter(Qt.Vertical)
+        right_splitter.setHandleWidth(12)
         self.fs_comp_table = SearchableTableWidget(
-            "Activity Frequency Comparison: Slow Cases vs Fast Cases"
+            "Activity Prevalence by Duration"
         )
         self.fs_slow_cases_table = SearchableTableWidget(
-            "Slow Cases List (Sorted by Longest Duration)",
+            "Slow Cases by Duration",
             enable_inspect_btn=True,
         )
         self.fs_slow_cases_table.case_selected.connect(self.open_case_in_explorer)
@@ -1468,7 +1973,7 @@ class MainWindow(QMainWindow):
         right_splitter.setSizes([300, 300])
 
         splitter.addWidget(right_splitter)
-        splitter.setSizes([580, 740])
+        splitter.setSizes([660, 660])
         self._adaptive_splitters.append(splitter)
         layout.addWidget(splitter, stretch=1)
 
@@ -1480,11 +1985,14 @@ class MainWindow(QMainWindow):
     def _build_tab_case_explorer(self) -> None:
         tab = QWidget()
         layout = QVBoxLayout(tab)
+        layout.setContentsMargins(0, 8, 0, 0)
+        layout.setSpacing(12)
 
         fbar = QFrame()
         fbar.setObjectName("FilterBar")
-        flayout = WrappingLayout(fbar)
-        flayout.setContentsMargins(10, 6, 10, 6)
+        flayout = FilterLayout(fbar)
+        flayout.setContentsMargins(12, 10, 12, 10)
+        flayout.setSpacing(12)
 
         self.explorer_highlight_combo = QComboBox()
         self.explorer_highlight_combo.addItem("Default (Outcomes & Fraud Assessment)")
@@ -1495,6 +2003,7 @@ class MainWindow(QMainWindow):
         layout.addWidget(fbar)
 
         splitter = QSplitter(Qt.Horizontal)
+        splitter.setHandleWidth(12)
         self.explorer_cases_table = SearchableTableWidget("Cases in Active Log", case_id_only=True)
         self.explorer_cases_table.table.selectionModel().selectionChanged.connect(
             self._on_explorer_case_selection_changed
@@ -1507,17 +2016,20 @@ class MainWindow(QMainWindow):
 
         self.explorer_case_header = QLabel("Open an XES event log to view cases.")
         self.explorer_case_header.setWordWrap(True)
+        self.explorer_case_header.setProperty("caseSummary", True)
         right_layout.addWidget(self.explorer_case_header)
 
         self.explorer_trace_table = SearchableTableWidget(
             "Chronological Event Trace",
             highlight_activities=set(DEFAULT_HIGHLIGHT_ACTIVITIES),
         )
+        trace_view = self.explorer_trace_table.table
+        trace_view.setItemDelegate(TraceHighlightDelegate(trace_view))
         right_layout.addWidget(self.explorer_trace_table, stretch=1)
 
         splitter.addWidget(self.explorer_cases_table)
         splitter.addWidget(right_widget)
-        splitter.setSizes([450, 870])
+        splitter.setSizes([396, 924])
         self._adaptive_splitters.append(splitter)
         layout.addWidget(splitter, stretch=1)
 
@@ -1530,11 +2042,14 @@ class MainWindow(QMainWindow):
         tab = QWidget()
         self.discovery_tab = tab
         layout = QVBoxLayout(tab)
+        layout.setContentsMargins(0, 8, 0, 0)
+        layout.setSpacing(12)
 
         fbar = QFrame()
         fbar.setObjectName("FilterBar")
-        flayout = WrappingLayout(fbar)
-        flayout.setContentsMargins(10, 6, 10, 6)
+        flayout = FilterLayout(fbar)
+        flayout.setContentsMargins(12, 10, 12, 10)
+        flayout.setSpacing(12)
 
         self.disc_algo_combo = QComboBox()
         self.disc_algo_combo.addItem("DFG (Frequency)", "dfg_frequency")
@@ -1600,17 +2115,19 @@ class MainWindow(QMainWindow):
         self.disc_status_lbl.setWordWrap(True)
         layout.addWidget(self.disc_status_lbl)
 
-        cards_row = WrappingLayout()
+        cards_row = MetricLayout()
         self.disc_kpis = [KpiCard(title) for title in DISCOVERY_KPI_TITLES]
         for c in self.disc_kpis:
             cards_row.addWidget(c)
         layout.addLayout(cards_row)
 
         splitter = QSplitter(Qt.Horizontal)
+        splitter.setHandleWidth(12)
 
-        graph_container = QWidget()
+        graph_container = QFrame()
+        graph_container.setObjectName("AnalysisPanel")
         graph_layout = QVBoxLayout(graph_container)
-        graph_layout.setContentsMargins(0, 0, 0, 0)
+        graph_layout.setContentsMargins(12, 10, 12, 10)
         graph_layout.setSpacing(4)
 
         self.disc_graph_view = ProcessGraphView()
@@ -1623,6 +2140,7 @@ class MainWindow(QMainWindow):
         graph_controls = QHBoxLayout()
         graph_controls.setSpacing(4)
         zoom = QLabel("100%")
+        self._graph_zoom_buttons = []
         zoom.setAccessibleName("Graph zoom")
         for text, tooltip, action in (
             ("−", "Zoom out", lambda: self.disc_graph_view.zoom_by(1 / 1.15)),
@@ -1633,6 +2151,7 @@ class MainWindow(QMainWindow):
             button.setAccessibleName(tooltip)
             button.setToolTip(tooltip)
             button.clicked.connect(action)
+            self._graph_zoom_buttons.append(button)
             graph_controls.addWidget(button)
         graph_controls.addWidget(zoom)
         graph_controls.addStretch(1)
@@ -1642,7 +2161,12 @@ class MainWindow(QMainWindow):
         graph_controls.addWidget(inspector)
         self.disc_graph_view.zoom_changed.connect(lambda scale: zoom.setText(f"{scale:.0%}"))
         graph_layout.addLayout(graph_controls)
-        graph_layout.addWidget(self.disc_graph_view, stretch=1)
+        self.disc_empty_state = EmptyState("graph")
+        self.disc_graph_body = QStackedWidget()
+        self.disc_graph_body.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Ignored)
+        self.disc_graph_body.addWidget(self.disc_empty_state)
+        self.disc_graph_body.addWidget(self.disc_graph_view)
+        graph_layout.addWidget(self.disc_graph_body, stretch=1)
         graph_layout.addWidget(self.disc_inspect_lbl)
 
         self.disc_table = SearchableTableWidget("Model Edges / Relations")
@@ -1699,6 +2223,7 @@ class MainWindow(QMainWindow):
         if self._closing or self.worker is not None:
             return
 
+        self._initial_import_error = False
         self.status_lbl.setText(f"Loading {os.path.basename(file_path)}…")
         self.dataset_detail.setText("Loading event log…")
         self.progress_bar.setValue(5)
@@ -1735,6 +2260,7 @@ class MainWindow(QMainWindow):
         if self._closing:
             self._finish_close_if_idle()
         elif error is not None:
+            self._initial_import_error = self.bundle is None
             self.status_lbl.setText(f"Could not load {file_name}.")
             self.dataset_detail.setText("Import failed · previous log retained" if self.bundle else "Import failed")
             self.progress_bar.setValue(0)
@@ -1764,7 +2290,25 @@ class MainWindow(QMainWindow):
         self.export_all_act.setEnabled(can_export)
         self.disc_export_btn.setEnabled(can_export and self._has_displayed_model())
         for table in self._search_tables:
-            table.export_btn.setEnabled(can_export)
+            table._export_allowed = can_export
+            table._interaction_allowed = has_dataset
+            if self.bundle is None:
+                table.empty_context = (
+                    ("Loading event log…", "Results will appear after validation.")
+                    if self.worker is not None else
+                    ("Could not open the event log", "Check the file and try opening it again.")
+                    if self._initial_import_error else
+                    ("No event log loaded", "Open an XES or XES.GZ file to begin.")
+                )
+            elif table is self.explorer_trace_table:
+                table.empty_context = ("No case selected", "Select a case to inspect its event trace.")
+            elif table is self.disc_table:
+                table.empty_context = ("No model relations", "Run discovery with a different configuration.")
+            elif table in (self.out_cases_table, self.rw_cases_table, self.seq_witness_table):
+                table.empty_context = ("No cases match", "Adjust the applied filter and try again.")
+            else:
+                table.empty_context = ("No rows to display", "No data is available for this panel.")
+            table._update_count()
         current_discovery_running = (
             self.discovery_worker is not None
             and self._is_current_discovery_request(self.discovery_worker.request)
@@ -1772,6 +2316,18 @@ class MainWindow(QMainWindow):
         self.disc_run_btn.setEnabled(
             has_dataset and self._pending_discovery is None and not current_discovery_running
         )
+        self.disc_fit_btn.setEnabled(has_dataset and self._has_displayed_model())
+        for button in self._graph_zoom_buttons:
+            button.setEnabled(has_dataset and self._has_displayed_model())
+        if self.disc_graph_body.currentWidget() is self.disc_empty_state:
+            if self.bundle is None:
+                self.disc_empty_state.show_message(*self.disc_table.empty_context)
+            elif current_discovery_running or self._pending_discovery is not None:
+                self.disc_empty_state.show_message("Discovering model…", "The graph will appear when discovery completes.")
+            else:
+                self.disc_empty_state.show_message("No process model displayed", "Configure discovery and select Discover.")
+        if self.bundle is None:
+            self.fs_empty_state.show_message(*self.fs_comp_table.empty_context)
         for tab, (button, label) in self._filter_buttons.items():
             button.setEnabled(has_dataset)
             button.setText("Applying…" if tab in self._filter_requests else label)
@@ -1780,6 +2336,8 @@ class MainWindow(QMainWindow):
             has_dataset and self.current_outcome_result is not None
             and "outcome" not in self._filter_requests
         )
+        self.out_reset_pins_btn.setEnabled(has_dataset)
+        self.explorer_highlight_combo.setEnabled(has_dataset and self._displayed_case_id is not None)
 
     def closeEvent(self, event: QCloseEvent) -> None:
         if self._workers_idle():
@@ -2096,6 +2654,7 @@ class MainWindow(QMainWindow):
 
     def _add_filter_status(self, layout: QVBoxLayout, tab: str) -> None:
         label = QLabel()
+        label.setProperty("support", True)
         label.setWordWrap(True)
         label.setTextFormat(Qt.PlainText)
         self._filter_status_labels[tab] = label
@@ -2128,10 +2687,26 @@ class MainWindow(QMainWindow):
             message = "Open an XES event log to see results."
         elif applied is None:
             message = "No applied result yet."
-        elif tab == "duration":
-            message = f"Applied threshold {applied[0]:g} days."
+        elif tab == "outcome":
+            activity, rule, lifecycle = applied
+            rule_text = {
+                "contains": "Contains", "not_contains": "Does not contain",
+                "starts_with": "Starts with", "ends_with": "Ends with",
+            }.get(rule, rule)
+            message = f"Applied filter: {rule_text} {activity} · Lifecycle: {lifecycle}"
+        elif tab == "rework":
+            activity, lifecycle, count, same_resource, exclude = applied
+            scope = "Same resource" if same_resource else "Any resource"
+            exclusion = " · Known resources only" if (
+                same_resource and exclude and self.bundle.validation["has_resource"]
+            ) else ""
+            message = f"Applied rework: {activity} · {lifecycle} · ≥ {count} occurrences · {scope}{exclusion}"
+        elif tab == "sequence":
+            first, second, relation, lifecycle = applied
+            relationship = "directly followed by" if relation == "directly_follows" else "eventually followed by"
+            message = f"Applied sequence: {first} {relationship} {second} · Lifecycle: {lifecycle}"
         else:
-            message = "Showing applied results."
+            message = f"Applied threshold: {applied[0]:g} days"
         if tab in self._filter_requests:
             message += " Calculating…"
         elif applied is not None and applied != self._filter_parameters(tab):
@@ -2205,21 +2780,28 @@ class MainWindow(QMainWindow):
     def _show_outcome_filter(self, res: Dict[str, Any]) -> None:
         self.current_outcome_result = res
 
-        self.out_card_rule.set_metrics(
-            res["rule_label"], res["lifecycle_notice"] or f"Lifecycle: {res['lifecycle']}"
-        )
+        short_rule = {
+            "contains": "Contains", "not_contains": "Excludes",
+            "starts_with": "Starts with", "ends_with": "Ends with",
+        }.get(res["mode"], res["mode"])
+        self.out_card_rule.set_metrics(short_rule, res["rule_label"])
+        self.out_card_rule.setToolTip(res["lifecycle_notice"] or f"Lifecycle: {res['lifecycle']}")
         self.out_card_cases.set_metrics(
             f"{res['case_count']:,} cases",
             f"{res['case_pct']:.2f}% of {res['total_cases']:,} cases",
         )
-        self.out_card_mean.set_metrics(
-            f"{res['mean_cycle_time_days']:.1f} days",
-            f"Exact: {res['mean_cycle_time_days']:.4f} days",
-        )
-        self.out_card_med_max.set_metrics(
-            f"{res['median_cycle_time_days']:.1f} d (med)",
-            f"Min: {res['min_cycle_time_days']:.2f} d | Max: {res['max_cycle_time_days']:.1f} d",
-        )
+        if res["case_count"]:
+            self.out_card_mean.set_metrics(
+                f"{res['mean_cycle_time_days']:.1f} days",
+                f"Exact: {res['mean_cycle_time_days']:.4f} days",
+            )
+            self.out_card_med_max.set_metrics(
+                f"{res['median_cycle_time_days']:.1f} d (med)",
+                f"Min: {res['min_cycle_time_days']:.2f} d | Max: {res['max_cycle_time_days']:.1f} d",
+            )
+        else:
+            self.out_card_mean.set_metrics("—", "No matching cases")
+            self.out_card_med_max.set_metrics("—", "No matching cases")
         self.out_cases_table.set_dataframe(res["cases_table"])
 
     def pin_current_outcome_filter(self) -> None:
@@ -2316,13 +2898,13 @@ class MainWindow(QMainWindow):
             resource_value = "—"
             resource_note = "Resource attribute missing"
         elif not same_res:
-            resource_value = f"{res['distinct_resources']:,} known resources"
-            resource_note = "Case counts include unidentified resources"
+            resource_value = f"{res['distinct_resources']:,}"
+            resource_note = "Known resources. Case counts include unidentified resources"
         elif res["resource_exclusion_applied"]:
-            resource_value = f"{res['distinct_resources']:,} resources"
+            resource_value = f"{res['distinct_resources']:,}"
             resource_note = "Excluding unidentified resources"
         else:
-            resource_value = f"{res['distinct_resources']:,} resource groups"
+            resource_value = f"{res['distinct_resources']:,}"
             resource_note = "Includes unidentified groups"
         self.rw_card_resources.set_metrics(resource_value, resource_note)
         self.rw_cases_table.set_dataframe(res["cases_table"])
@@ -2420,26 +3002,29 @@ class MainWindow(QMainWindow):
     def _populate_fast_slow(self, fs: dict) -> None:
         thresh = fs["threshold_days"]
         threshold_text = f"{thresh:.2f}".rstrip("0").rstrip(".")
+        fast_mean = f"{fs['fast_mean_days']:.1f} d" if fs["fast_count"] else "—"
+        slow_mean = f"{fs['slow_mean_days']:.1f} d" if fs["slow_count"] else "—"
         self.cfs_fast.set_metrics(
-            f"{fs['fast_count']:,} ({fs['fast_pct']:.1f}%)",
-            f"< {threshold_text} days | Mean: {fs['fast_mean_days']:.1f} d",
+            f"{fs['fast_count']:,}",
+            f"{fs['fast_pct']:.1f}% of cases · < {threshold_text} days · Mean: {fast_mean}",
         )
         self.cfs_slow.set_metrics(
-            f"{fs['slow_count']:,} ({fs['slow_pct']:.1f}%)",
-            f"≥ {threshold_text} days | Mean: {fs['slow_mean_days']:.1f} d",
+            f"{fs['slow_count']:,}",
+            f"{fs['slow_pct']:.1f}% of cases · ≥ {threshold_text} days · Mean: {slow_mean}",
         )
         self.cfs_slow_max.set_metrics(
-            f"Max {fs['slow_max_days']:.1f} days",
-            f"Slow mean: {fs['slow_mean_days']:.1f} days",
+            f"{fs['slow_max_days']:.1f} days" if fs["slow_count"] else "—",
+            f"Maximum · Mean: {slow_mean}" if fs["slow_count"] else "No slow cases",
         )
         self.cfs_slow_end_cancel.set_metrics(
-            f"{fs['slow_end_o_cancelled']:,} cases ({fs['slow_end_o_cancelled_pct']:.1f}%)",
-            f"vs {fs['fast_end_o_cancelled']:,} in fast cases",
+            f"{fs['slow_end_o_cancelled']:,}",
+            f"{fs['slow_end_o_cancelled_pct']:.1f}% of slow cases · vs {fs['fast_end_o_cancelled']:,} in fast cases",
         )
         self.fs_comp_table.set_dataframe(fs["comparison_table"])
         self.fs_slow_cases_table.set_dataframe(fs["slow_cases_table"])
 
         if self.bundle is not None and not self.bundle.case_stats.empty:
+            self.fs_chart_body.setCurrentWidget(self.fs_canvas)
             if self._threshold_line is None:
                 self._build_duration_chart(thresh)
             self._threshold_line.set_xdata([thresh, thresh])
@@ -2472,7 +3057,6 @@ class MainWindow(QMainWindow):
         counts, edges = self._duration_histogram
         self._duration_axis = self.fs_fig.add_subplot(211)
         self._prevalence_axis = self.fs_fig.add_subplot(212)
-        self.fs_fig.subplots_adjust(left=0.29, right=0.96, top=0.92, bottom=0.11, hspace=0.57)
         self._histogram_artist = self._duration_axis.stairs(counts, edges, fill=True, alpha=0.85)
         self._threshold_line = self._duration_axis.axvline(
             thresh, linestyle="--", linewidth=2, label="Threshold"
@@ -2497,7 +3081,7 @@ class MainWindow(QMainWindow):
             "Top Activities More Frequent in Slow Cases", fontsize=10
         )
         self._prevalence_axis.set_xlabel("% of Cases Containing Activity", fontsize=9)
-        self._prevalence_axis.legend(fontsize=8)
+        self._prevalence_axis.legend(fontsize=8, loc="upper center", bbox_to_anchor=(0.5, -0.53), ncols=2)
         self._style_duration_chart()
 
     def _style_duration_chart(self) -> None:
@@ -2513,7 +3097,7 @@ class MainWindow(QMainWindow):
                 axis.set_facecolor(colors["panel"])
                 axis.set_axisbelow(True)
                 axis.grid(axis="x", linewidth=0.5, color=colors["border"])
-                axis.tick_params(colors=colors["secondary"], labelsize=8)
+                axis.tick_params(which="both", colors=colors["secondary"], labelsize=8)
                 axis.title.set_color(colors["text"])
                 axis.xaxis.label.set_color(colors["secondary"])
                 axis.yaxis.label.set_color(colors["secondary"])
@@ -2533,9 +3117,21 @@ class MainWindow(QMainWindow):
     # ------------------------------------------------------------------
     # Tab 6 Handlers (Case Explorer)
     # ------------------------------------------------------------------
-    def open_case_in_explorer(self, case_id: str) -> None:
+    def open_case_in_explorer(self, case_id: str, *, filter_tab: str | None = None) -> None:
         if self.bundle is None or case_id not in self._case_details.index:
             return
+        combo = self.explorer_highlight_combo
+        applied = self._applied_filter_settings.get(filter_tab) if filter_tab else None
+        with QSignalBlocker(combo):
+            previous = combo.count() - 1
+            if previous > 0 and combo.itemData(previous) is not None:
+                combo.removeItem(previous)
+            if applied:
+                activities = list(dict.fromkeys(applied[:2] if filter_tab == "sequence" else applied[:1]))
+                combo.addItem("Applied filter activities", activities)
+                combo.setItemData(combo.count() - 1, " · ".join(activities), Qt.ToolTipRole)
+                combo.setCurrentIndex(combo.count() - 1)
+        self.explorer_trace_table.table.clearSelection()
         self.tabs.setCurrentIndex(5)
         self._select_explorer_case(case_id, reveal=True)
         self.explorer_cases_table.table.setFocus()
@@ -2567,8 +3163,10 @@ class MainWindow(QMainWindow):
         cid = self.explorer_cases_table.get_selected_case_id(allow_first=False)
         if cid:
             self._load_case_trace(cid)
+            self.explorer_highlight_combo.setEnabled(self.worker is None)
         else:
             self._displayed_case_id = None
+            self.explorer_highlight_combo.setEnabled(False)
             if self.explorer_trace_table.model.rowCount():
                 self.explorer_trace_table.set_dataframe(pd.DataFrame())
             message = "Select a case to view its trace."
@@ -2580,31 +3178,35 @@ class MainWindow(QMainWindow):
 
     def _on_explorer_highlight_changed(self) -> None:
         highlights = self._get_active_highlight_set()
-        self.explorer_trace_table.model.set_highlight_activities(highlights)
+        self.explorer_trace_table.model.set_highlight_activities(
+            highlights, green=self.explorer_highlight_combo.currentIndex() > 0
+        )
         self._reveal_trace_highlight(highlights)
 
     def _get_active_highlight_set(self) -> Set[str]:
         if self.explorer_highlight_combo.currentIndex() <= 0:
             return set(DEFAULT_HIGHLIGHT_ACTIVITIES)
+        applied_activities = self.explorer_highlight_combo.currentData()
+        if applied_activities is not None:
+            return set(applied_activities)
         return {self.explorer_highlight_combo.currentText()}
 
     def _load_case_trace(self, case_id: str) -> None:
         if not self.bundle:
             return
         case_id = str(case_id)
-        highlights = self._get_active_highlight_set()
         if case_id == self._displayed_case_id:
-            self._reveal_trace_highlight(highlights)
+            self._on_explorer_highlight_changed()
             return
         trace_df = get_case_trace(self.bundle.df, case_id, case_index=self._case_index)
         if case_id in self._case_details.index:
             r = self._case_details.loc[case_id]
+            self.explorer_case_header.setToolTip(f"Cycle time: {float(r['duration_days']):.4f} days")
             self.explorer_case_header.setText(
-                f"<b>Selected Case:</b> <code>{escape(case_id)}</code> | "
-                f"<b>Events:</b> {int(r['event_count'])} | "
-                f"<b>Cycle Time:</b> {float(r['duration_days']):.2f} days "
-                f"({float(r['duration_days']):.4f} d) | "
-                f"<b>End Activity:</b> <code>{escape(r['end_activity'])}</code>"
+                f"<b>Selected case</b><br><code>{escape(case_id)}</code><br>"
+                f"<b>Events</b> {int(r['event_count'])} &nbsp; "
+                f"<b>Cycle time</b> {float(r['duration_days']):.2f} days &nbsp; "
+                f"<b>End activity</b> {escape(r['end_activity'])}"
             )
         else:
             self.explorer_case_header.setText(
@@ -2612,8 +3214,8 @@ class MainWindow(QMainWindow):
             )
 
         self._displayed_case_id = case_id
-        self.explorer_trace_table.set_dataframe(trace_df, highlight_activities=highlights)
-        self._reveal_trace_highlight(highlights)
+        self.explorer_trace_table.set_dataframe(trace_df)
+        self._on_explorer_highlight_changed()
 
     def _reveal_trace_highlight(self, highlights: Set[str]) -> None:
         trace = self.explorer_trace_table
@@ -2626,7 +3228,6 @@ class MainWindow(QMainWindow):
             proxy_index = trace.proxy.mapFromSource(source_index)
             if proxy_index.isValid():
                 trace.table.scrollTo(proxy_index, QAbstractItemView.PositionAtCenter)
-                trace.table.selectRow(proxy_index.row())
 
     # ------------------------------------------------------------------
     # Tab 7 Handlers (Process Discovery & DFG)
@@ -2767,9 +3368,13 @@ class MainWindow(QMainWindow):
                 title, val, sub = res.kpis[index]
             else:
                 title, val, sub = DISCOVERY_KPI_TITLES[index], "-", ""
-            card.title_lbl.setText(title.upper())
+            card.title_lbl.setText(title.capitalize() if title.isupper() else title)
             card.set_metrics(val, sub)
         self.disc_table.set_dataframe(res.table_df)
+        header = self.disc_table.table.horizontalHeader()
+        if "frequency" in res.table_df.columns:
+            frequency = int(res.table_df.columns.get_loc("frequency"))
+            header.moveSection(header.visualIndex(frequency), 0)
         self._graph_summary = (
             (
                 f"{len(res.nodes):,} nodes · {len(res.edges):,} edges"
@@ -2777,11 +3382,15 @@ class MainWindow(QMainWindow):
             )
             if res.nodes else ""
         )
+        self.disc_graph_body.setCurrentWidget(self.disc_graph_view if res.nodes else self.disc_empty_state)
         self.disc_graph_view.render_discovery(res)
 
     @Slot(bool)
     def _on_graph_build_state(self, building: bool) -> None:
-        self.disc_fit_btn.setEnabled(not building)
+        can_navigate = not building and self.disc_graph_view.has_exportable_graph
+        self.disc_fit_btn.setEnabled(can_navigate)
+        for button in self._graph_zoom_buttons:
+            button.setEnabled(can_navigate)
         self.disc_export_btn.setEnabled(self._can_export() and self._has_displayed_model())
         self.disc_inspect_lbl.setText("Building process graph…" if building else self._graph_summary)
 
@@ -3007,19 +3616,36 @@ class MainWindow(QMainWindow):
         QMessageBox.information(
             self,
             "About & Runtime Environment",
-            "<h3>PM4Py Process Mining & Event Log Explorer</h3>"
-            "<p>Interactive desktop analytics built with Python, PM4Py, pandas, Matplotlib, and PySide6.</p>"
+            f"<h3>{APP_TITLE}</h3>"
+            f"<p>{APP_TAGLINE}</p>"
+            "<p>Powered by PM4Py</p>"
             "<p>" + "<br>".join(lines) + "</p>",
         )
 
 
 def launch_app(initial_xes: Optional[str] = None) -> int:
     """Launch the desktop application."""
-    app = QApplication.instance() or QApplication(sys.argv)
+    app = QApplication.instance()
+    if app is None:
+        if sys.platform == "win32":
+            from ctypes import WinDLL, c_long, c_wchar_p
+
+            set_taskbar_id = WinDLL("shell32").SetCurrentProcessExplicitAppUserModelID
+            set_taskbar_id.argtypes = (c_wchar_p,)
+            set_taskbar_id.restype = c_long
+            set_taskbar_id("Traceon.ProcessIntelligenceStudio")
+        app = QApplication(sys.argv)
+    app.setApplicationName(APP_NAME)
+    app.setApplicationDisplayName(APP_NAME)
+    app.setWindowIcon(QIcon(str(TRACEON_ASSETS / "traceon-standalone.png")))
     app.setStyle("Fusion")
     win = MainWindow(
         initial_xes=initial_xes, settings=QSettings("PM4Py Explorer", "Workbench"),
         application_theme=True,
     )
     win.show()
+    if sys.platform == "win32":
+        from bpic17_app.windows_branding import set_taskbar_icon
+
+        set_taskbar_icon(win)
     return app.exec()

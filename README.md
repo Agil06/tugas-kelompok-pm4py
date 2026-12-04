@@ -1,4 +1,4 @@
-# PM4Py Process Mining & Event Log Explorer (`bpic17_app`)
+# Traceon — Process Intelligence Studio (`bpic17_app`)
 
 Aplikasi desktop berbasis **Python**, **PM4Py**, **pandas**, **Matplotlib**, dan **PySide6** untuk membaca, memvalidasi, memfilter, dan mengeksplorasi event log XES (khususnya **BPI Challenge 2017 / BPIC17**) secara interaktif tanpa angka hard-coded.
 

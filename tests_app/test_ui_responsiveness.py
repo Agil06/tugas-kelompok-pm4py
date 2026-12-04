@@ -6,22 +6,21 @@ import time
 import unittest
 from dataclasses import replace
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from unittest.mock import patch
 
 import pandas as pd
 from pandas.testing import assert_frame_equal
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
-from tempfile import TemporaryDirectory
-
 from PySide6.QtCore import QPointF, QSettings, Qt
 from PySide6.QtTest import QTest
-from PySide6.QtWidgets import QApplication, QLabel, QMessageBox
+from PySide6.QtWidgets import QAbstractItemView, QApplication, QLabel, QMessageBox, QScrollArea, QWidget
 
 from bpic17_app.analyzer import analyze_fast_slow, run_full_analysis
 from bpic17_app.discovery import DiscoveryResult, GraphEdge, GraphNode
 from bpic17_app.graph_view import ProcessGraphView
-from bpic17_app.gui import MainWindow, SearchableTableWidget
+from bpic17_app.gui import KpiCard, MainWindow, MetricLayout, SearchableTableWidget
 
 
 class TestResponsiveViews(unittest.TestCase):
@@ -99,6 +98,76 @@ class TestResponsiveViews(unittest.TestCase):
         table.set_search("")
         self.assertEqual(updates, [2, 0, 3])
 
+    def test_metric_rows_fill_width_and_fit_wrapped_labels(self):
+        panel = QWidget()
+        self.addCleanup(panel.close)
+        layout = MetricLayout(panel)
+        cards = [KpiCard("Slow cases ending with O_Cancelled", "31,220",
+                         "A long supporting description that needs room to wrap across several lines.")
+                 for _ in range(5)]
+        for card in cards:
+            layout.addWidget(card)
+        panel.show()
+        for width in (1096, 600):
+            panel.resize(width, 500)
+            QTest.qWait(15)
+            rows = {}
+            for card in cards:
+                rows.setdefault(card.y(), []).append(card)
+                for label in (card.title_lbl, card.value_lbl, card.sub_lbl):
+                    self.assertGreaterEqual(label.height(), label.heightForWidth(label.width()))
+            self.assertEqual(len(rows), 1 if width > 900 else 2)
+            for row in rows.values():
+                self.assertEqual(row[0].x(), 0)
+                self.assertEqual(row[-1].geometry().right() + 1, width)
+                self.assertEqual(len({card.height() for card in row}), 1)
+                self.assertLessEqual(max(card.width() for card in row) - min(card.width() for card in row), 1)
+
+    def test_empty_states_and_normal_desktop_height(self):
+        win = MainWindow()
+        self.addCleanup(win.close)
+        win.resize(1366, 768)
+        win.show()
+
+        def check_viewport():
+            for index in (1, 4):
+                win.tabs.setCurrentIndex(index)
+                QTest.qWait(20)
+                page = win.tabs.currentWidget()
+                scroll = page.findChild(QScrollArea, options=Qt.FindDirectChildrenOnly)
+                self.assertEqual(scroll.verticalScrollBar().maximum(), 0)
+
+        self.assertEqual(win.ov_cases_table.empty_state.heading.text(), "No event log loaded")
+        self.assertFalse(win.ov_cases_table.export_btn.isEnabled())
+        self.assertFalse(win.disc_fit_btn.isEnabled())
+        check_viewport()
+        win.populate_from_bundle(replace(self.fixture))
+        check_viewport()
+        table = win.ov_cases_table
+        self.assertIs(table._body.currentWidget(), table.table)
+        self.assertFalse(table.inspect_btn.isEnabled())
+        table.table.selectRow(0)
+        self.assertTrue(table.inspect_btn.isEnabled())
+        table.set_search("no result for this text")
+        self.assertIs(table._body.currentWidget(), table.empty_state)
+        self.assertEqual(table.empty_state.heading.text(), "No matching rows")
+        self.assertFalse(table.inspect_btn.isEnabled())
+        table.set_search("")
+        self.assertIs(table._body.currentWidget(), table.table)
+
+    def test_compact_timestamp_keeps_precise_sort_search_and_tooltip(self):
+        table = SearchableTableWidget("Trace")
+        self.addCleanup(table.close)
+        values = ["2016-01-01 09:51:15.304000+00:00", "2016-01-01 09:51:15.104000+00:00"]
+        table.set_dataframe(pd.DataFrame({"timestamp": values}))
+        table.table.sortByColumn(0, Qt.AscendingOrder)
+        first = table.proxy.index(0, 0)
+        self.assertEqual(first.data(), "01 Jan 2016, 09:51:15")
+        self.assertEqual(first.data(Qt.ToolTipRole), values[1])
+        table.set_search(".304000")
+        self.assertEqual(table.proxy.rowCount(), 1)
+        self.assertEqual(table.model.dataframe()["timestamp"].tolist(), values)
+
     def test_explorer_search_checks_case_ids_and_inspect_selects_exact_row(self):
         win = self.window
         cases = win.explorer_cases_table
@@ -125,6 +194,40 @@ class TestResponsiveViews(unittest.TestCase):
         cases.table.clearSelection()
         self.assertTrue(win.explorer_trace_table.model.dataframe().empty)
         self.assertIsNone(win._displayed_case_id)
+
+    def test_inspect_rework_renders_green_trace_rows_in_both_themes(self):
+        win = self.window
+        win.resize(1380, 860)
+        win.show()
+        win.tabs.setCurrentIndex(2)
+        source = win.rw_cases_table
+        source.set_search("CASE_07_FRAUD_SAME_RES")
+        source.table.selectRow(0)
+        self.assertTrue(source.inspect_btn.isEnabled())
+        source.inspect_btn.click()
+        QTest.qWait(20)
+
+        trace = win.explorer_trace_table
+        self.assertEqual(win._displayed_case_id, "CASE_07_FRAUD_SAME_RES")
+        frame = trace.model.dataframe()
+        matching_rows = frame.index[frame["activity"].str.contains("fraud", case=False)]
+        self.assertTrue(len(matching_rows))
+        index = trace.proxy.mapFromSource(trace.model.index(int(matching_rows[0]), 0))
+        trace.table.scrollTo(index, QAbstractItemView.PositionAtCenter)
+        for theme, expected in (("dark", "#064e3b"), ("light", "#d1fae5")):
+            with self.subTest(theme=theme):
+                if win._theme_name != theme:
+                    win.theme_btn.click()
+                trace.table.clearSelection()
+                for selected in (False, True):
+                    if selected:
+                        trace.table.selectRow(index.row())
+                    QTest.qWait(15)
+                    cell = trace.table.visualRect(index)
+                    snapshot = trace.table.viewport().grab()
+                    scale = snapshot.devicePixelRatio()
+                    point = (round((cell.left() + 8) * scale), round(cell.center().y() * scale))
+                    self.assertEqual(snapshot.toImage().pixelColor(*point).name(), expected)
 
     def test_duration_job_reuses_histogram_and_artists(self):
         win = self.window

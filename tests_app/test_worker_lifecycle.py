@@ -249,7 +249,7 @@ class TestWorkerLifecycle(unittest.TestCase):
             self.window.run_discovery_async()
             self.until(self.jobs_idle)
         self.assertEqual(
-            [card.value_lbl.text() for card in self.window.disc_kpis], ["0", "-", "-", "-"]
+            [card.value_lbl.text() for card in self.window.disc_kpis], ["0", "—", "—", "—"]
         )
         self.assertTrue(self.window.disc_table.model.dataframe().empty)
         self.assertEqual(self.window.disc_graph_view.scene().items(), [])

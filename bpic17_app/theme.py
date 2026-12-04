@@ -47,21 +47,23 @@ def palette(colors):
 
 def stylesheet(c):
     return f"""
-QMainWindow, QStackedWidget {{ background: {c['background']}; }}
+QMainWindow, QStackedWidget, QWidget#AnalysisScrollContent {{ background: {c['background']}; }}
 QLabel {{ background: transparent; color: {c['text']}; }}
 QFrame#Sidebar, QMenuBar {{ background: {c['sidebar']}; }}
 QFrame#Sidebar {{ border-right: 1px solid {c['border']}; }}
-QFrame#Toolbar, QFrame#Card, QFrame#FilterBar, QFrame#DatasetCard {{
+QFrame#Toolbar, QFrame#AnalysisPanel, QFrame#FilterBar, QFrame#DatasetCard, QLabel[caseSummary="true"] {{
     background: {c['panel']}; border: 1px solid {c['border']}; border-radius: 8px;
 }}
+QLabel[caseSummary="true"] {{ padding: 12px; }}
+QFrame#Card {{ background: {c['elevated']}; border: 1px solid {c['border']}; border-radius: 9px; }}
 QLabel#Brand {{ font-size: 15px; font-weight: 700; }}
 QLabel#PageTitle {{ font-size: 24px; font-weight: 600; }}
-QLabel#CardValue {{ font-size: 24px; font-weight: 600; }}
-QLabel#CardTitle, QLabel#SectionTitle {{ font-weight: 600; }}
+QLabel#CardValue {{ font-size: 28px; font-weight: 600; }}
+QLabel#CardTitle, QLabel#SectionTitle, QLabel#EmptyHeading {{ font-weight: 600; }}
 QLabel#SectionTitle {{ font-size: 15px; }}
 QLabel[support="true"], QLabel#CardSub {{ color: {c['secondary']}; font-size: 12px; }}
 QPushButton, QToolButton {{
-    min-height: 28px; padding: 0px 10px; border-radius: 6px;
+    min-height: 32px; padding: 0px 12px; border-radius: 6px;
     background: {c['elevated']}; color: {c['text']}; border: 1px solid {c['strong']}; font-weight: 600;
 }}
 QPushButton:hover, QToolButton:hover {{ background: {c['hover']}; }}
@@ -71,26 +73,67 @@ QPushButton[primary="true"] {{ background: {c['accent']}; color: #090E1B; border
 QPushButton[primary="true"]:hover {{ background: {c['accent_hover']}; }}
 QPushButton[primary="true"]:pressed {{ background: {c['pressed']}; color: white; }}
 QPushButton[primary="true"]:disabled {{ background: {c['elevated']}; color: {c['muted']}; border-color: {c['border']}; }}
-QPushButton[nav="true"] {{ text-align: left; padding: 2px 8px; background: transparent; border: 1px solid transparent; color: {c['secondary']}; }}
+QPushButton[tertiary="true"] {{ background: transparent; border-color: transparent; color: {c['secondary']}; }}
+QPushButton#SidebarToggle {{ min-width: 32px; max-width: 32px; padding: 0; }}
+QPushButton[nav="true"] {{ min-height: 34px; text-align: left; padding: 2px 8px; background: transparent; border: 1px solid transparent; color: {c['secondary']}; }}
 QPushButton[nav="true"]:hover {{ background: {c['hover']}; }}
 QPushButton[nav="true"]:checked {{ background: {c['selected']}; color: {c['text']}; border-left: 3px solid {c['accent']}; }}
-QPushButton:focus, QToolButton:focus, QLineEdit:focus, QComboBox:focus, QAbstractSpinBox:focus {{
+QPushButton:focus, QToolButton:focus, QComboBox:focus {{
     border: 1px solid {c['accent']};
 }}
-QLineEdit, QComboBox, QAbstractSpinBox {{
+QComboBox {{
     min-height: 27px; padding: 0px 7px; border-radius: 6px;
     background: {c['input']}; color: {c['text']}; border: 1px solid {c['strong']};
+}}
+QLineEdit#TableSearch {{
+    min-height: 34px; padding: 0px 12px; border-radius: 6px;
+    background: {c['input']}; color: {c['text']}; border: 1px solid {c['strong']};
+}}
+QLineEdit#TableSearch:focus {{
+    border-color: {c['accent']};
+}}
+QLineEdit#TableSearch:disabled {{
+    color: {c['muted']};
+}}
+QFrame#NumericInput {{
+    background: {c['input']}; border: 1px solid {c['strong']}; border-radius: 6px;
+}}
+QFrame#NumericInput[editing="true"] {{
+    border-color: {c['accent']};
+}}
+QFrame#NumericInput QLineEdit {{
+    padding: 0; margin: 0; border: none; background: transparent; color: {c['text']};
+}}
+QFrame#NumericInput QLineEdit:disabled {{
+    color: {c['muted']};
+}}
+QPushButton#NumericStep {{
+    min-height: 0; padding: 0; border: none; border-radius: 0;
+    border-left: 1px solid {c['border']}; background: {c['elevated']};
+    color: {c['text']}; font-size: 16px;
+}}
+QPushButton#NumericStep[trailingStep="true"] {{
+    border-top-right-radius: 5px; border-bottom-right-radius: 5px;
+}}
+QPushButton#NumericStep:hover {{
+    background: {c['hover']};
+}}
+QPushButton#NumericStep:pressed {{
+    background: {c['selected']};
+}}
+QPushButton#NumericStep:disabled {{
+    background: {c['input']}; color: {c['muted']};
 }}
 QCheckBox, QMenuBar {{ color: {c['text']}; }}
 QComboBox QAbstractItemView, QMenu {{
     background: {c['panel']}; color: {c['text']}; border: 1px solid {c['strong']}; selection-background-color: {c['selected']};
 }}
-QTableView {{ background: {c['panel']}; color: {c['text']}; alternate-background-color: {c['elevated']}; border: 1px solid {c['border']}; }}
-QTableView::item {{ padding: 3px 7px; border-bottom: 1px solid {c['border']}; }}
+QTableView {{ background: {c['panel']}; color: {c['text']}; alternate-background-color: {c['elevated']}; border: none; }}
+QTableView::item {{ padding: 3px 10px; border-bottom: 1px solid {c['border']}; }}
 QTableView::item:hover {{ background: {c['hover']}; }}
 QTableView::item:selected {{ background: {c['selected']}; }}
-QHeaderView::section {{ background: {c['elevated']}; padding: 6px; color: {c['secondary']}; border: 0; border-bottom: 1px solid {c['strong']}; font-weight: 600; }}
-QSplitter::handle {{ background: {c['border']}; }}
+QHeaderView::section {{ background: {c['elevated']}; padding: 8px 10px; color: {c['secondary']}; border: 0; border-bottom: 1px solid {c['strong']}; font-weight: 600; }}
+QSplitter::handle {{ background: transparent; }}
 QSplitter::handle:hover {{ background: {c['accent']}; }}
 QScrollBar:vertical {{ background: {c['input']}; width: 12px; margin: 0; }}
 QScrollBar:horizontal {{ background: {c['input']}; height: 12px; margin: 0; }}
@@ -106,6 +149,7 @@ QToolTip {{ color: {c['text']}; background: {c['panel']}; border: 1px solid {c['
 
 
 ICON_PATHS = {
+    "search": "M10 4a6 6 0 1 0 0 12 6 6 0 0 0 0-12z M14.5 14.5L20 20",
     "overview": "M3 3h8v8H3z M14 3h7v8h-7z M3 14h8v7H3z M14 14h7v7h-7z",
     "filter": "M3 4h18l-7 8v6l-4 2v-8z",
     "rework": "M20 7h-13a4 4 0 0 0 0 8h2 M17 4l3 3-3 3 M4 17h13a4 4 0 0 0 0-8h-2 M7 14l-3 3 3 3",
@@ -115,6 +159,7 @@ ICON_PATHS = {
     "graph": "M2 9h5v6H2z M17 3h5v5h-5z M17 16h5v5h-5z M7 12h5V5h5 M12 12v6h5",
     "sidebar": "M3 4h18v16H3z M9 4v16",
     "theme": "M12 3a9 9 0 1 0 9 9 7 7 0 0 1-9-9z",
+    "sun": "M12 8a4 4 0 1 0 0 8 4 4 0 1 0 0-8 M12 2v2 M12 20v2 M2 12h2 M20 12h2 M5 5l2 2 M17 17l2 2 M5 19l2-2 M17 7l2-2",
 }
 
 
