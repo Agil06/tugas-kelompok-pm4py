@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import os
 import sys
-from typing import Any, Dict, List, Optional, Set
+from dataclasses import dataclass
+from html import escape
+from typing import Any, Dict, List, NamedTuple, Optional, Set
 
 import matplotlib
 matplotlib.use("QtAgg")
@@ -20,8 +22,9 @@ from PySide6.QtCore import (
     Qt,
     QThread,
     Signal,
+    Slot,
 )
-from PySide6.QtGui import QAction, QColor, QFont, QFontMetrics
+from PySide6.QtGui import QAction, QCloseEvent, QColor, QFont, QFontMetrics
 from PySide6.QtWidgets import (
     QAbstractItemView,
     QApplication,
@@ -185,6 +188,8 @@ DEFAULT_HIGHLIGHT_ACTIVITIES = {
     "W_Assess potential fraud",
 }
 
+DISCOVERY_KPI_TITLES = ("CASES COVERED", "ELEMENTS", "EDGES / TRANSITIONS", "METRIC")
+
 
 class PandasTableModel(QAbstractTableModel):
     """Virtualized table model backed by a pandas DataFrame."""
@@ -271,68 +276,87 @@ class PandasTableModel(QAbstractTableModel):
         return None
 
 
+class AnalysisInterrupted(Exception):
+    """Stop at a progress boundary after Qt requests interruption."""
+
+
 class AnalysisWorker(QThread):
-    """Background worker thread so XES parsing never freezes the desktop UI."""
+    """Parse and summarize an XES log away from the GUI thread."""
 
     progress = Signal(str, int)
-    finished_bundle = Signal(object)
-    failed = Signal(str)
 
     def __init__(self, file_path: str, parent: Optional[QWidget] = None) -> None:
         super().__init__(parent)
         self.file_path = file_path
+        self.bundle: Optional[AnalysisBundle] = None
+        self.error: Optional[str] = None
 
     def run(self) -> None:
         try:
-            bundle = run_full_analysis(
+            self.bundle = run_full_analysis(
                 self.file_path,
-                progress_cb=lambda msg, pct: self.progress.emit(msg, pct),
+                progress_cb=self._report_progress,
             )
-            self.finished_bundle.emit(bundle)
+        except AnalysisInterrupted:
+            return
         except Exception as exc:
-            self.failed.emit(str(exc))
+            self.error = str(exc)
+
+    def _report_progress(self, message: str, percent: int) -> None:
+        if self.isInterruptionRequested():
+            raise AnalysisInterrupted()
+        self.progress.emit(message, percent)
+
+
+class DiscoveryParameters(NamedTuple):
+    algorithm: str
+    lifecycle: str
+    top_k_variants: int
+    min_edge_freq: int
+    dependency_threshold: float
+    noise_threshold: float
+
+
+@dataclass(frozen=True)
+class DiscoveryRequest:
+    dataset_generation: int
+    request_id: int
+    file_path: str
+    parameters: DiscoveryParameters
 
 
 class DiscoveryWorker(QThread):
-    """Background worker for running PM4Py discovery algorithms without blocking UI."""
-
-    finished_result = Signal(object)
-    failed = Signal(str)
+    """Run PM4Py discovery and graph layout away from the GUI thread."""
 
     def __init__(
         self,
         df: pd.DataFrame,
-        algorithm: str,
-        lifecycle: str,
-        top_k_variants: int,
-        min_edge_freq: int,
-        dependency_threshold: float,
-        noise_threshold: float,
+        request: DiscoveryRequest,
         parent: Optional[QWidget] = None,
     ) -> None:
         super().__init__(parent)
-        self._df = df
-        self._algorithm = algorithm
-        self._lifecycle = lifecycle
-        self._top_k = top_k_variants
-        self._min_freq = min_edge_freq
-        self._dep = dependency_threshold
-        self._noise = noise_threshold
+        self._df: Optional[pd.DataFrame] = df
+        self.request = request
+        self.result: Optional[DiscoveryResult] = None
+        self.error: Optional[str] = None
 
     def run(self) -> None:
         try:
-            res = discover_process_model(
-                self._df,
-                algorithm=self._algorithm,
-                lifecycle=self._lifecycle,
-                top_k_variants=self._top_k,
-                min_edge_freq=self._min_freq,
-                dependency_threshold=self._dep,
-                noise_threshold=self._noise,
-            )
-            self.finished_result.emit(res)
+            if self.isInterruptionRequested():
+                return
+            # PM4Py may add columns to its input during discovery.
+            assert self._df is not None
+            df = self._df.copy()
+            self._df = None
+            if self.isInterruptionRequested():
+                return
+            result = discover_process_model(df, *self.request.parameters)
+            if not self.isInterruptionRequested():
+                self.result = result
         except Exception as exc:
-            self.failed.emit(str(exc))
+            self.error = str(exc)
+        finally:
+            self._df = None
 
 
 class KpiCard(QFrame):
@@ -522,11 +546,19 @@ class MainWindow(QMainWindow):
         self.bundle: Optional[AnalysisBundle] = None
         self.worker: Optional[AnalysisWorker] = None
         self.discovery_worker: Optional[DiscoveryWorker] = None
+        self._closing = False
+        self._dataset_generation = 0
+        self._discovery_request_id = 0
+        self._pending_discovery: Optional[DiscoveryRequest] = None
+        self._applied_discovery: Optional[DiscoveryRequest] = None
+        self._initial_discovery_pending = False
+        self._duration_pending = False
         self.pinned_outcome_rows: List[Dict[str, Any]] = []
         self.current_outcome_result: Optional[Dict[str, Any]] = None
 
         self._build_menu()
         self._build_ui()
+        self._update_job_actions()
 
         if initial_xes and os.path.isfile(initial_xes):
             self.start_analysis(initial_xes)
@@ -535,13 +567,13 @@ class MainWindow(QMainWindow):
         menubar = self.menuBar()
         file_menu = menubar.addMenu("&File")
 
-        open_act = QAction("Open XES Event Log...", self)
-        open_act.triggered.connect(self.prompt_open_xes)
-        file_menu.addAction(open_act)
+        self.open_act = QAction("Open XES Event Log...", self)
+        self.open_act.triggered.connect(self.prompt_open_xes)
+        file_menu.addAction(self.open_act)
 
-        export_all_act = QAction("Export Summary Snapshot (CSV)...", self)
-        export_all_act.triggered.connect(self.export_all_summary)
-        file_menu.addAction(export_all_act)
+        self.export_all_act = QAction("Export Summary Snapshot (CSV)...", self)
+        self.export_all_act.triggered.connect(self.export_all_summary)
+        file_menu.addAction(self.export_all_act)
 
         file_menu.addSeparator()
         exit_act = QAction("Exit", self)
@@ -585,6 +617,7 @@ class MainWindow(QMainWindow):
 
         self.file_lbl = QLabel("<b>Dataset:</b> No XES loaded")
         self.status_lbl = QLabel("Ready — Open a .xes event log to explore.")
+        self.status_lbl.setTextFormat(Qt.PlainText)
         self.progress_bar = QProgressBar()
         self.progress_bar.setFixedWidth(200)
         self.progress_bar.setValue(0)
@@ -610,6 +643,7 @@ class MainWindow(QMainWindow):
         self._build_tab_fast_slow()
         self._build_tab_case_explorer()
         self._build_tab_discovery()
+        self.tabs.currentChanged.connect(self._populate_visible_tab)
 
     # ------------------------------------------------------------------
     # Tab 1: Log Overview
@@ -891,6 +925,7 @@ class MainWindow(QMainWindow):
     # ------------------------------------------------------------------
     def _build_tab_fast_slow(self) -> None:
         tab = QWidget()
+        self.duration_tab = tab
         layout = QVBoxLayout(tab)
 
         fbar = QFrame()
@@ -1021,6 +1056,7 @@ class MainWindow(QMainWindow):
     # ------------------------------------------------------------------
     def _build_tab_discovery(self) -> None:
         tab = QWidget()
+        self.discovery_tab = tab
         layout = QVBoxLayout(tab)
 
         fbar = QFrame()
@@ -1094,13 +1130,13 @@ class MainWindow(QMainWindow):
 
         layout.addWidget(fbar)
 
+        self.disc_status_lbl = QLabel("Open an XES event log to start discovery.")
+        self.disc_status_lbl.setTextFormat(Qt.PlainText)
+        self.disc_status_lbl.setWordWrap(True)
+        layout.addWidget(self.disc_status_lbl)
+
         cards_row = QHBoxLayout()
-        self.disc_kpis = [
-            KpiCard("CASES COVERED", "-", ""),
-            KpiCard("ELEMENTS", "-", ""),
-            KpiCard("EDGES / TRANSITIONS", "-", ""),
-            KpiCard("METRIC", "-", ""),
-        ]
+        self.disc_kpis = [KpiCard(title) for title in DISCOVERY_KPI_TITLES]
         for c in self.disc_kpis:
             cards_row.addWidget(c)
         layout.addLayout(cards_row)
@@ -1128,12 +1164,23 @@ class MainWindow(QMainWindow):
         layout.addWidget(splitter, stretch=1)
 
         self._sync_discovery_param_visibility()
+        self.disc_algo_combo.currentIndexChanged.connect(self._on_discovery_parameters_changed)
+        self.disc_lifecycle_combo.currentIndexChanged.connect(self._on_discovery_parameters_changed)
+        for spin in (
+            self.disc_variants_spin,
+            self.disc_min_freq_spin,
+            self.disc_dep_spin,
+            self.disc_noise_spin,
+        ):
+            spin.valueChanged.connect(self._on_discovery_parameters_changed)
         self.tabs.addTab(tab, "Process Discovery && DFG")
 
     # ------------------------------------------------------------------
     # File Loading & Worker Handlers
     # ------------------------------------------------------------------
     def prompt_open_xes(self) -> None:
+        if self._closing or self.worker is not None:
+            return
         default_dir = os.path.abspath("ignore_TUGAS-PM4PY")
         if not os.path.isdir(default_dir):
             default_dir = os.getcwd()
@@ -1151,60 +1198,99 @@ class MainWindow(QMainWindow):
             self.start_analysis(self.bundle.file_path)
 
     def start_analysis(self, file_path: str) -> None:
-        if self.worker is not None and self.worker.isRunning():
+        if self._closing or self.worker is not None:
             return
 
-        self.open_btn.setEnabled(False)
-        self.rerun_btn.setEnabled(False)
-        self.export_summary_btn.setEnabled(False)
-        self.file_lbl.setText(f"<b>Dataset:</b> {os.path.basename(file_path)}")
-        self.status_lbl.setText("Loading XES via PM4Py...")
+        self.status_lbl.setText(f"Loading {os.path.basename(file_path)}…")
         self.progress_bar.setValue(5)
 
         self.worker = AnalysisWorker(file_path, self)
-        self.worker.progress.connect(self._on_worker_progress)
-        self.worker.finished_bundle.connect(self._on_worker_finished)
-        self.worker.failed.connect(self._on_worker_failed)
+        self.worker.progress.connect(self._on_worker_progress, Qt.QueuedConnection)
+        self.worker.finished.connect(self._on_analysis_stopped, Qt.QueuedConnection)
+        self._update_job_actions()
         self.worker.start()
 
+    @Slot(str, int)
     def _on_worker_progress(self, msg: str, pct: int) -> None:
-        self.status_lbl.setText(msg)
-        self.progress_bar.setValue(pct)
+        if self._closing or self.worker is None or self.sender() is not self.worker:
+            return
+        stage = msg if pct < 100 else "Preparing views…"
+        self.status_lbl.setText(f"{os.path.basename(self.worker.file_path)} · {stage}")
+        self.progress_bar.setValue(min(pct, 95))
 
-    def _on_worker_failed(self, err_msg: str) -> None:
-        self.open_btn.setEnabled(True)
-        self.rerun_btn.setEnabled(self.bundle is not None)
-        self.export_summary_btn.setEnabled(self.bundle is not None)
-        self.status_lbl.setText("Failed to load XES file.")
-        self.progress_bar.setValue(0)
-        QMessageBox.critical(self, "XES Import Error", err_msg)
+    @Slot()
+    def _on_analysis_stopped(self) -> None:
+        worker = self.worker
+        if worker is None or self.sender() is not worker:
+            return
+        self.worker = None
+        bundle = worker.bundle
+        error = worker.error
+        file_name = os.path.basename(worker.file_path)
+        worker.bundle = None
+        worker.deleteLater()
 
-    def _on_worker_finished(self, bundle: AnalysisBundle) -> None:
-        self.open_btn.setEnabled(True)
-        self.rerun_btn.setEnabled(True)
-        self.export_summary_btn.setEnabled(True)
-        self.populate_from_bundle(bundle)
+        if self._closing:
+            self._finish_close_if_idle()
+        elif error is not None:
+            self.status_lbl.setText(f"Could not load {file_name}.")
+            self.progress_bar.setValue(0)
+            self._update_job_actions()
+            self._populate_visible_tab()
+            self._start_pending_discovery()
+            QMessageBox.critical(self, "XES Import Error", error)
+        elif bundle is not None:
+            self.populate_from_bundle(bundle)
+        else:
+            self._update_job_actions()
+
+    def _update_job_actions(self) -> None:
+        can_open = not self._closing and self.worker is None
+        has_dataset = can_open and self.bundle is not None
+        self.open_btn.setEnabled(can_open)
+        self.open_act.setEnabled(can_open)
+        self.rerun_btn.setEnabled(has_dataset)
+        self.export_summary_btn.setEnabled(has_dataset)
+        self.export_all_act.setEnabled(has_dataset)
+        current_discovery_running = (
+            self.discovery_worker is not None
+            and self._is_current_discovery_request(self.discovery_worker.request)
+        )
+        self.disc_run_btn.setEnabled(
+            has_dataset and self._pending_discovery is None and not current_discovery_running
+        )
+
+    def closeEvent(self, event: QCloseEvent) -> None:
+        if self.worker is None and self.discovery_worker is None:
+            super().closeEvent(event)
+            return
+        event.ignore()
+        if not self._closing:
+            self._closing = True
+            self._invalidate_discovery_request()
+            if self.worker is not None:
+                self.worker.requestInterruption()
+            self.tabs.setEnabled(False)
+            self.status_lbl.setText("Closing when background work stops…")
+            self._update_job_actions()
+
+    def _finish_close_if_idle(self) -> None:
+        if self.worker is None and self.discovery_worker is None:
+            self.close()
 
     # ------------------------------------------------------------------
     # Dynamic Population & Interactive Filter Execution
     # ------------------------------------------------------------------
     def populate_from_bundle(self, bundle: AnalysisBundle) -> None:
         """Populate dynamic dropdowns and initial views from an AnalysisBundle."""
+        self._dataset_generation += 1
+        self._invalidate_discovery_request()
         self.bundle = bundle
-        self.rerun_btn.setEnabled(True)
-        self.export_summary_btn.setEnabled(True)
 
         v = bundle.validation
         ov = bundle.overview
         activities: List[str] = v.get("activities", [])
         lifecycles: List[str] = v.get("lifecycle_values", [])
-
-        self.file_lbl.setText(
-            f"<b>Dataset:</b> {v['file_name']} "
-            f"({v['total_cases']:,} cases, {v['total_events']:,} events)"
-        )
-        self.status_lbl.setText("Ready")
-        self.progress_bar.setValue(100)
 
         # Populate dynamic activity & lifecycle combo boxes across all tabs
         for combo in (
@@ -1302,7 +1388,7 @@ class MainWindow(QMainWindow):
         self.apply_sequence_filter()
 
         # Tab 5: Duration & Bottlenecks
-        self._populate_fast_slow(bundle.fast_slow)
+        self._duration_pending = True
 
         # Tab 6: Case Explorer
         self.explorer_cases_table.set_dataframe(bundle.case_stats)
@@ -1310,8 +1396,32 @@ class MainWindow(QMainWindow):
             first_cid = str(bundle.case_stats.iloc[0]["case_id"])
             self._load_case_trace(first_cid)
 
-        # Tab 7: Process Discovery & DFG (initial DFG Frequency view)
-        self.run_discovery_sync()
+        # Populate the chart and start mining when their tabs are viewed.
+        self._applied_discovery = None
+        self._initial_discovery_pending = True
+        self._apply_discovery_result(
+            DiscoveryResult(algorithm="", nodes=[], edges=[], table_df=pd.DataFrame())
+        )
+        self._set_discovery_status("The initial model runs when you open this tab.")
+        self.file_lbl.setText(
+            f"<b>Dataset:</b> {escape(v['file_name'])} "
+            f"({v['total_cases']:,} cases, {v['total_events']:,} events)"
+        )
+        self.status_lbl.setText("Ready")
+        self.progress_bar.setValue(100)
+        self._populate_visible_tab()
+        self._update_job_actions()
+
+    @Slot()
+    def _populate_visible_tab(self) -> None:
+        if self.bundle is None or self._closing:
+            return
+        tab = self.tabs.currentWidget()
+        if tab is self.duration_tab and self._duration_pending:
+            self._populate_fast_slow(self.bundle.fast_slow)
+            self._duration_pending = False
+        elif tab is self.discovery_tab and self._initial_discovery_pending:
+            self.run_discovery_async()
 
     @staticmethod
     def _set_combo_if_exists(
@@ -1335,13 +1445,19 @@ class MainWindow(QMainWindow):
         mode = self.out_mode_combo.currentData() or "contains"
         lc = self.out_lifecycle_combo.currentText() or "All"
 
-        res = filter_by_activity_rule(
-            self.bundle.df,
-            self.bundle.case_stats,
-            activity=act,
-            mode=mode,
-            lifecycle=lc,
-        )
+        preset = self.bundle.ex_11_7.get("accepted_filter")
+        if preset is not None and (act, mode, lc) == (
+            preset["activity"], preset["mode"], preset["lifecycle"]
+        ):
+            res = preset
+        else:
+            res = filter_by_activity_rule(
+                self.bundle.df,
+                self.bundle.case_stats,
+                activity=act,
+                mode=mode,
+                lifecycle=lc,
+            )
         self.current_outcome_result = res
 
         self.out_card_rule.set_metrics(res["rule_label"], f"Lifecycle: {res['lifecycle']}")
@@ -1399,15 +1515,32 @@ class MainWindow(QMainWindow):
         same_res = bool(self.rw_scope_combo.currentData())
         excl_empty = bool(self.rw_exclude_empty_chk.isChecked())
 
-        res = filter_rework_and_resource(
-            self.bundle.df,
-            self.bundle.case_stats,
-            activity=act,
-            lifecycle=lc,
-            min_count=min_cnt,
-            same_resource=same_res,
-            exclude_empty_resource=excl_empty,
-        )
+        preset = self.bundle.ex_11_18 if same_res else self.bundle.ex_11_15
+        if (
+            act.strip().lower() == preset["activity"].strip().lower()
+            and lc.strip().lower() == preset["lifecycle"].strip().lower()
+            and min_cnt == preset["min_count"]
+            and excl_empty == preset["exclude_empty_resource"]
+        ):
+            res = preset
+            # Presets expose legacy column names. Keep the interactive schema.
+            cases_table = res["cases_table"].rename(columns={
+                "complete_count": "matching_occurrences",
+                "same_resource_complete_count": "same_resource_occurrences",
+                "total_case_completes": "total_case_occurrences",
+                "complete_timestamps": "timestamps",
+            })
+        else:
+            res = filter_rework_and_resource(
+                self.bundle.df,
+                self.bundle.case_stats,
+                activity=act,
+                lifecycle=lc,
+                min_count=min_cnt,
+                same_resource=same_res,
+                exclude_empty_resource=excl_empty,
+            )
+            cases_table = res["cases_table"]
 
         scope_str = "Same Resource" if same_res else "Any Resource"
         self.rw_card_cases.set_metrics(
@@ -1426,7 +1559,7 @@ class MainWindow(QMainWindow):
             f"{res['distinct_resources']:,} resources",
             "Excluding empty/UNKNOWN" if excl_empty else "Including all",
         )
-        self.rw_cases_table.set_dataframe(res["cases_table"])
+        self.rw_cases_table.set_dataframe(cases_table)
 
         ev_df = res["evidence_events"]
         if not ev_df.empty:
@@ -1466,14 +1599,21 @@ class MainWindow(QMainWindow):
         rel = self.seq_rel_combo.currentData() or "eventually_follows"
         lc = self.seq_lifecycle_combo.currentText() or "All"
 
-        res = filter_sequence_relation(
-            self.bundle.df,
-            self.bundle.case_stats,
-            first_activity=act_a,
-            second_activity=act_b,
-            relation=rel,
-            lifecycle=lc,
-        )
+        preset = self.bundle.ex_11_22
+        if (act_a, act_b, rel, lc) == (
+            preset["first_activity"], preset["second_activity"],
+            preset["relation"], preset["lifecycle"],
+        ):
+            res = preset
+        else:
+            res = filter_sequence_relation(
+                self.bundle.df,
+                self.bundle.case_stats,
+                first_activity=act_a,
+                second_activity=act_b,
+                relation=rel,
+                lifecycle=lc,
+            )
 
         rel_symbol = "... →" if rel == "eventually_follows" else "→"
         self.seq_card_ans.set_metrics(
@@ -1503,6 +1643,7 @@ class MainWindow(QMainWindow):
         )
         self.bundle.fast_slow = fs
         self._populate_fast_slow(fs)
+        self._duration_pending = False
 
     def _populate_fast_slow(self, fs: dict) -> None:
         thresh = fs["threshold_days"]
@@ -1673,8 +1814,8 @@ class MainWindow(QMainWindow):
         self.disc_noise_lbl.setVisible(show_noise)
         self.disc_noise_spin.setVisible(show_noise)
 
-    def _get_discovery_params(self) -> tuple:
-        return (
+    def _get_discovery_params(self) -> DiscoveryParameters:
+        return DiscoveryParameters(
             self.disc_algo_combo.currentData() or "dfg_frequency",
             self.disc_lifecycle_combo.currentText() or "complete",
             int(self.disc_variants_spin.value()),
@@ -1683,54 +1824,125 @@ class MainWindow(QMainWindow):
             float(self.disc_noise_spin.value()),
         )
 
-    def run_discovery_sync(self) -> None:
-        if not self.bundle:
-            return
-        algo, lc, top_k, min_freq, dep, noise = self._get_discovery_params()
-        res = discover_process_model(
-            self.bundle.df,
-            algorithm=algo,
-            lifecycle=lc,
-            top_k_variants=top_k,
-            min_edge_freq=min_freq,
-            dependency_threshold=dep,
-            noise_threshold=noise,
-        )
-        self._apply_discovery_result(res)
+    def _invalidate_discovery_request(self) -> None:
+        self._discovery_request_id += 1
+        self._pending_discovery = None
+        if self.discovery_worker is not None:
+            self.discovery_worker.requestInterruption()
 
-    def run_discovery_async(self) -> None:
-        if not self.bundle:
-            return
-        if self.discovery_worker is not None and self.discovery_worker.isRunning():
-            return
-        algo, lc, top_k, min_freq, dep, noise = self._get_discovery_params()
-        self.disc_run_btn.setEnabled(False)
-        self.disc_inspect_lbl.setText(f"Running {self.disc_algo_combo.currentText()}...")
-        self.discovery_worker = DiscoveryWorker(
-            self.bundle.df, algo, lc, top_k, min_freq, dep, noise, self
+    def _is_current_discovery_request(self, request: DiscoveryRequest) -> bool:
+        return (
+            request.dataset_generation == self._dataset_generation
+            and request.request_id == self._discovery_request_id
         )
-        self.discovery_worker.finished_result.connect(self._on_discovery_finished)
-        self.discovery_worker.failed.connect(self._on_discovery_failed)
+
+    @Slot()
+    def _on_discovery_parameters_changed(self) -> None:
+        self._invalidate_discovery_request()
+        if self.bundle is not None:
+            self._set_discovery_status("Settings edited. Select Discover to apply them.")
+        self._update_job_actions()
+
+    def _set_discovery_status(self, message: str) -> None:
+        if self._applied_discovery is not None:
+            request = self._applied_discovery
+            params = request.parameters
+            index = self.disc_algo_combo.findData(params.algorithm)
+            algorithm = self.disc_algo_combo.itemText(index) or params.algorithm
+            variants = str(params.top_k_variants) if params.top_k_variants else "All"
+            applied = (
+                f"Applied to {os.path.basename(request.file_path)} · {algorithm} · "
+                f"Lifecycle {params.lifecycle} · Top variants {variants}"
+            )
+            if params.algorithm in ("dfg_frequency", "dfg_performance", "heuristics"):
+                applied += f" · Min edge frequency {params.min_edge_freq:,}"
+            if params.algorithm == "heuristics":
+                applied += f" · Dependency {params.dependency_threshold:.2f}"
+            if params.algorithm in ("inductive_petri", "inductive_tree"):
+                applied += f" · Noise {params.noise_threshold:.2f}"
+            message = f"{applied}\n{message}" if message else applied
+        self.disc_status_lbl.setText(message)
+
+    @Slot()
+    def run_discovery_async(self) -> None:
+        if self.bundle is None or self._closing or self.worker is not None:
+            return
+        if self._pending_discovery is not None or (
+            self.discovery_worker is not None
+            and self._is_current_discovery_request(self.discovery_worker.request)
+        ):
+            return
+
+        self._initial_discovery_pending = False
+        self._discovery_request_id += 1
+        self._pending_discovery = DiscoveryRequest(
+            self._dataset_generation,
+            self._discovery_request_id,
+            self.bundle.file_path,
+            self._get_discovery_params(),
+        )
+        if self.discovery_worker is not None:
+            self._set_discovery_status("Waiting for the previous discovery job to finish…")
+        self._start_pending_discovery()
+        self._update_job_actions()
+
+    def _start_pending_discovery(self) -> None:
+        request = self._pending_discovery
+        if (
+            request is None
+            or self.bundle is None
+            or self.discovery_worker is not None
+            or self.worker is not None
+            or self._closing
+        ):
+            return
+        self._pending_discovery = None
+        self._set_discovery_status("Discovering model…")
+        self.discovery_worker = DiscoveryWorker(
+            self.bundle.df, request, self
+        )
+        self.discovery_worker.finished.connect(self._on_discovery_stopped, Qt.QueuedConnection)
         self.discovery_worker.start()
 
-    def _on_discovery_finished(self, res: DiscoveryResult) -> None:
-        self.disc_run_btn.setEnabled(True)
-        self._apply_discovery_result(res)
+    @Slot()
+    def _on_discovery_stopped(self) -> None:
+        worker = self.discovery_worker
+        if worker is None or self.sender() is not worker:
+            return
+        self.discovery_worker = None
+        result, error = worker.result, worker.error
+        worker.result = None
+        worker.deleteLater()
 
-    def _on_discovery_failed(self, err_msg: str) -> None:
-        self.disc_run_btn.setEnabled(True)
-        self.disc_inspect_lbl.setText(f"Discovery failed: {err_msg}")
-        QMessageBox.critical(self, "Discovery Error", err_msg)
+        if self._closing:
+            self._finish_close_if_idle()
+            return
+        if self._is_current_discovery_request(worker.request):
+            if error is not None:
+                self._set_discovery_status(f"Discovery failed: {error}")
+            elif result is not None:
+                self._apply_discovery_result(result)
+                self._applied_discovery = worker.request
+                self._set_discovery_status("" if result.nodes else "No model for this selection.")
+        self._start_pending_discovery()
+        self._update_job_actions()
 
     def _apply_discovery_result(self, res: DiscoveryResult) -> None:
-        for card, kpi in zip(self.disc_kpis, res.kpis):
-            title, val, sub = kpi
+        for index, card in enumerate(self.disc_kpis):
+            if index < len(res.kpis):
+                title, val, sub = res.kpis[index]
+            else:
+                title, val, sub = DISCOVERY_KPI_TITLES[index], "-", ""
             card.title_lbl.setText(title.upper())
             card.set_metrics(val, sub)
         self.disc_graph_view.render_discovery(res)
         self.disc_table.set_dataframe(res.table_df)
         self.disc_inspect_lbl.setText(
-            f"{len(res.nodes):,} nodes · {len(res.edges):,} edges — Scroll to zoom · Drag nodes · Click to inspect"
+            (
+                f"{len(res.nodes):,} nodes · {len(res.edges):,} edges"
+                " — Scroll to zoom · Drag nodes · Click to inspect"
+            )
+            if res.nodes else ""
         )
 
     def _export_discovery_png(self) -> None:
@@ -1745,7 +1957,7 @@ class MainWindow(QMainWindow):
             QMessageBox.information(self, "Export PNG", f"Saved graph image to:\n{path}")
 
     def export_all_summary(self) -> None:
-        if not self.bundle:
+        if self.bundle is None or self.worker is not None or self._closing:
             return
         path, _ = QFileDialog.getSaveFileName(
             self,

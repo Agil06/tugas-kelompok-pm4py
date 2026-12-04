@@ -778,6 +778,7 @@ def analyze_11_7(df: pd.DataFrame, case_stats: pd.DataFrame) -> Dict[str, Any]:
         "canceled_mean_days": res_e["mean_cycle_time_days"],
         "overlap_accepted_and_refused": both_accept_refuse_count,
         "summary_table": summary_df,
+        "accepted_filter": res_c,
         "cases_11_7_c": res_c["cases_table"],
         "cases_11_7_d": res_d["cases_table"],
         "cases_11_7_e": res_e["cases_table"],
