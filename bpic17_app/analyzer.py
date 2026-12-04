@@ -6,6 +6,7 @@ import csv
 import os
 import platform
 from dataclasses import dataclass
+from numbers import Number
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
 import numpy as np
@@ -13,6 +14,7 @@ import pandas as pd
 import pm4py
 
 REQUIRED_COLUMNS = ("case:concept:name", "concept:name", "time:timestamp")
+LIFECYCLE_COLUMN = "lifecycle:transition"
 INVALID_RESOURCES = {"", "unknown", "none", "nan", "null", "<na>"}
 
 
@@ -52,7 +54,32 @@ def get_environment_info() -> Dict[str, str]:
 
 
 def prepare_dataframe(df: pd.DataFrame) -> pd.DataFrame:
-    """Validate required columns and normalize event ordering deterministically."""
+    """Normalize event timestamps and keep only cases with valid required fields."""
+    normalized, _ = _prepare_dataframe(df)
+    return normalized
+
+
+def normalize_timestamps(source: pd.Series) -> pd.Series:
+    """Parse event dates as UTC and support mixed formats across pandas versions."""
+    if not pd.api.types.is_datetime64_any_dtype(source):
+        # Numeric log attributes do not establish an epoch or time unit.
+        source = source.mask(source.map(lambda value: isinstance(value, Number))).astype("string")
+    timestamps = pd.to_datetime(source, utc=True, errors="coerce")
+    retry = timestamps.isna() & source.notna()
+    if not retry.any():
+        return timestamps
+
+    # A column-wide format can reject valid values. Combine scalar retries as
+    # objects so pandas can choose a compatible timezone and subsecond unit.
+    recovered = source.loc[retry].map(
+        lambda value: pd.to_datetime(value, utc=True, errors="coerce")
+    )
+    combined = timestamps.astype(object)
+    combined.iloc[np.flatnonzero(retry.to_numpy())] = recovered.to_numpy(dtype=object)
+    return pd.to_datetime(combined, utc=True, errors="coerce")
+
+
+def _prepare_dataframe(df: pd.DataFrame) -> Tuple[pd.DataFrame, Dict[str, Any]]:
     if not isinstance(df, pd.DataFrame) or df.empty:
         raise ValueError("Event log is empty or not a valid DataFrame.")
 
@@ -60,52 +87,54 @@ def prepare_dataframe(df: pd.DataFrame) -> pd.DataFrame:
     if missing:
         raise ValueError(f"Missing required XES attributes: {', '.join(missing)}")
 
-    # Fast path: skip redundant copy/to_datetime/sort when already normalized (e.g. r4pm/pm4py output)
-    case_col = df["case:concept:name"]
-    act_col = df["concept:name"]
-    ts_col = df["time:timestamp"]
+    case_key, activity_key, timestamp_key = REQUIRED_COLUMNS
+    case_values = df[case_key].astype("string")
+    activity_values = df[activity_key].astype("string")
+    invalid_case = case_values.isna() | case_values.str.strip().eq("").fillna(False)
+    invalid_activity = activity_values.isna() | activity_values.str.strip().eq("").fillna(False)
 
-    needs_copy = False
-    if not pd.api.types.is_string_dtype(case_col) or not pd.api.types.is_string_dtype(act_col):
-        needs_copy = True
-    if not pd.api.types.is_datetime64_any_dtype(ts_col) or getattr(ts_col.dt, "tz", None) is None:
-        needs_copy = True
-    if ts_col.isna().any():
-        needs_copy = True
-
-    if not needs_copy:
-        same_case = case_col.eq(case_col.shift(1))
-        case_changes = int((~same_case).sum())
-        ts_ok = bool((ts_col.ge(ts_col.shift(1)) | (~same_case)).all())
-        if case_changes == int(case_col.nunique()) and ts_ok:
-            return df.reset_index(drop=True) if not df.index.is_monotonic_increasing else df
-
-    df = df.copy()
-    df["@@orig_pos"] = np.arange(len(df), dtype=np.int64)
-    if not pd.api.types.is_string_dtype(df["case:concept:name"]):
-        df["case:concept:name"] = df["case:concept:name"].astype(str)
-    if not pd.api.types.is_string_dtype(df["concept:name"]):
-        df["concept:name"] = df["concept:name"].astype(str)
-    if not pd.api.types.is_datetime64_any_dtype(df["time:timestamp"]) or getattr(df["time:timestamp"].dt, "tz", None) is None:
-        df["time:timestamp"] = pd.to_datetime(
-            df["time:timestamp"], utc=True, errors="coerce"
+    timestamps = normalize_timestamps(df[timestamp_key])
+    invalid_time = timestamps.isna()
+    rejected_cases = case_values[~invalid_case & (invalid_activity | invalid_time)].unique()
+    rejected = invalid_case | case_values.isin(rejected_cases)
+    quality = {
+        "input_events": len(df),
+        "rejected_events": int(rejected.sum()),
+        "rejected_cases": len(rejected_cases),
+        "unassigned_events": int(invalid_case.sum()),
+        "invalid_activity_events": int(invalid_activity.sum()),
+        "invalid_timestamp_events": int(invalid_time.sum()),
+        "rejected_case_ids": tuple(rejected_cases),
+    }
+    keep = ~rejected
+    if not keep.any():
+        raise ValueError(
+            f"No valid cases remain. Excluded {quality['rejected_events']:,} events "
+            f"({quality['rejected_cases']:,} affected cases, "
+            f"{quality['unassigned_events']:,} events without a case ID)."
         )
 
-    if df["time:timestamp"].isna().any():
-        bad_count = int(df["time:timestamp"].isna().sum())
-        df = df.dropna(subset=["case:concept:name", "concept:name", "time:timestamp"])
-        if df.empty:
-            raise ValueError(f"All {bad_count} events had invalid timestamps.")
+    if rejected.any():
+        normalized = df.loc[keep].copy(deep=False)
+        case_values = case_values.loc[keep]
+        activity_values = activity_values.loc[keep]
+        timestamps = timestamps.loc[keep]
+    else:
+        normalized = df.copy(deep=False)
+    normalized[case_key] = case_values
+    normalized[activity_key] = activity_values
+    normalized[timestamp_key] = timestamps
+    cases = normalized[case_key]
+    times = normalized[timestamp_key]
+    same_case = cases.eq(cases.shift(1)).fillna(False)
+    if (~same_case).sum() == cases.nunique() and (
+        times.ge(times.shift(1)) | ~same_case
+    ).all():
+        return normalized.reset_index(drop=True), quality
 
-    df = (
-        df.sort_values(
-            ["case:concept:name", "time:timestamp", "@@orig_pos"],
-            kind="mergesort",
-        )
-        .drop(columns=["@@orig_pos"])
-        .reset_index(drop=True)
-    )
-    return df
+    # Stable single-key sorts preserve input order for equal case timestamps.
+    normalized = normalized.sort_values(timestamp_key, kind="stable")
+    return normalized.sort_values(case_key, kind="stable", ignore_index=True), quality
 
 
 def load_and_validate_xes(file_path: str) -> Tuple[pd.DataFrame, Dict[str, Any]]:
@@ -121,23 +150,23 @@ def load_and_validate_xes(file_path: str) -> Tuple[pd.DataFrame, Dict[str, Any]]
     if not isinstance(raw_df, pd.DataFrame):
         raw_df = pm4py.convert_to_dataframe(raw_df)
 
-    df = prepare_dataframe(raw_df)
+    df, quality = _prepare_dataframe(raw_df)
     attributes = sorted(pm4py.get_event_attributes(df))
-    has_lifecycle = "lifecycle:transition" in df.columns
+    has_lifecycle = LIFECYCLE_COLUMN in df.columns
     has_resource = "org:resource" in df.columns
 
     lifecycle_values: List[str] = []
     if has_lifecycle:
-        lifecycle_values = sorted(
-            df["lifecycle:transition"].dropna().astype(str).unique().tolist()
-        )
+        lifecycle_text = df[LIFECYCLE_COLUMN].dropna().astype(str).str.strip()
+        lifecycle_values = sorted(lifecycle_text[lifecycle_text.ne("")].unique().tolist())
 
     activities = sorted(df["concept:name"].dropna().astype(str).unique().tolist())
 
     validation = {
         "file_path": os.path.abspath(file_path),
         "file_name": os.path.basename(file_path),
-        "status": "Valid XES Event Log",
+        "status": "Valid XES Event Log" if not quality["rejected_events"] else "XES loaded with exclusions",
+        "quality": quality,
         "total_cases": int(df["case:concept:name"].nunique()),
         "total_events": int(len(df)),
         "has_case_id": "case:concept:name" in df.columns,
@@ -236,7 +265,28 @@ def compute_overview(df: pd.DataFrame, case_stats: pd.DataFrame) -> Dict[str, An
 
 def act_res_res_invalid(series: pd.Series) -> pd.Series:
     """Return boolean mask for empty/unknown resource strings."""
-    return series.str.lower().isin(INVALID_RESOURCES)
+    return series.isna() | series.str.lower().isin(INVALID_RESOURCES)
+
+
+def _normalized_resources(series: pd.Series) -> pd.Series:
+    return series.astype("string").str.strip().replace("", pd.NA)
+
+
+def lifecycle_mask(
+    df: pd.DataFrame, lifecycle: str
+) -> Tuple[Optional[pd.Series], Optional[str]]:
+    """Return the selection mask, or an explanation when the lifecycle cannot be used."""
+    selection = (lifecycle or "All").strip()
+    if not selection or selection.lower() == "all":
+        return None, None
+    if LIFECYCLE_COLUMN not in df.columns:
+        return None, f"Lifecycle '{selection}' unavailable (attribute missing)."
+    mask = df[LIFECYCLE_COLUMN].astype("string").str.strip().str.lower().eq(
+        selection.lower()
+    ).fillna(False)
+    if not mask.any():
+        return mask, f"No events match lifecycle '{selection}'."
+    return mask, None
 
 
 # ======================================================================
@@ -261,92 +311,49 @@ def filter_by_activity_rule(
     Cycle time is always computed from the full unfiltered trace in `case_stats`.
     """
     total_cases = int(len(case_stats))
-    use_lc = (
-        lifecycle
-        and lifecycle != "All"
-        and "lifecycle:transition" in df.columns
-    )
-
-    if mode == "ends_with" and not use_lc:
+    labels = {
+        "contains": "Contains",
+        "not_contains": "Does Not Contain",
+        "ends_with": "Ends With",
+        "starts_with": "Starts With",
+    }
+    if mode not in labels:
+        raise ValueError(f"Unsupported filter mode: {mode}")
+    lc_mask, lifecycle_notice = lifecycle_mask(df, lifecycle)
+    lc_label = (lifecycle or "").strip() if lc_mask is not None or lifecycle_notice else "All"
+    rule_label = f"{labels[mode]} '{activity}'"
+    if lifecycle_notice:
+        matched_cases = case_stats.iloc[:0].reset_index(drop=True)
+    elif mode == "ends_with" and lc_mask is None:
         matched_cases = case_stats[case_stats["end_activity"] == activity].reset_index(
             drop=True
         )
-        rule_label = f"Ends With '{activity}'"
-    elif mode == "starts_with" and not use_lc:
+    elif mode == "starts_with" and lc_mask is None:
         matched_cases = case_stats[
             case_stats["start_activity"] == activity
         ].reset_index(drop=True)
-        rule_label = f"Starts With '{activity}'"
+    elif mode in ("starts_with", "ends_with"):
+        grouped = df.groupby("case:concept:name", sort=False)
+        endpoint = grouped.head(1) if mode == "starts_with" else grouped.tail(1)
+        selected = endpoint.loc[lc_mask.loc[endpoint.index]]
+        ids = selected.loc[selected["concept:name"].eq(activity), "case:concept:name"].unique()
+        matched_cases = case_stats[case_stats["case_id"].isin(ids)].reset_index(drop=True)
     else:
-        sub = df
-        if use_lc:
-            lc_mask = (
-                sub["lifecycle:transition"].fillna("").astype(str).str.strip().str.lower()
-                == lifecycle.strip().lower()
+        if mode == "contains" and lc_mask is None:
+            sub = pm4py.filter_event_attribute_values(
+                df, "concept:name", [activity], level="case", retain=True
             )
-            sub = sub[lc_mask]
-
-        if mode == "contains":
-            if not use_lc:
-                filt_df = pm4py.filter_event_attribute_values(
-                    df, "concept:name", [activity], level="case", retain=True
-                )
-                ids = set(filt_df["case:concept:name"].unique())
-            else:
-                ids = set(
-                    sub.loc[sub["concept:name"] == activity, "case:concept:name"].unique()
-                )
-            matched_cases = case_stats[case_stats["case_id"].isin(ids)].reset_index(
-                drop=True
-            )
-            rule_label = f"Contains '{activity}'"
-        elif mode == "not_contains":
-            ids = set(
-                sub.loc[sub["concept:name"] == activity, "case:concept:name"].unique()
-            )
-            matched_cases = case_stats[~case_stats["case_id"].isin(ids)].reset_index(
-                drop=True
-            )
-            rule_label = f"Does Not Contain '{activity}'"
-        elif mode == "ends_with":
-            tail_df = df.groupby("case:concept:name", sort=False).tail(1)
-            cond = tail_df["concept:name"] == activity
-            if use_lc:
-                cond = cond & (
-                    tail_df["lifecycle:transition"]
-                    .fillna("")
-                    .astype(str)
-                    .str.strip()
-                    .str.lower()
-                    == lifecycle.strip().lower()
-                )
-            ids = set(tail_df.loc[cond, "case:concept:name"].unique())
-            matched_cases = case_stats[case_stats["case_id"].isin(ids)].reset_index(
-                drop=True
-            )
-            rule_label = f"Ends With '{activity}'"
-        elif mode == "starts_with":
-            head_df = df.groupby("case:concept:name", sort=False).head(1)
-            cond = head_df["concept:name"] == activity
-            if use_lc:
-                cond = cond & (
-                    head_df["lifecycle:transition"]
-                    .fillna("")
-                    .astype(str)
-                    .str.strip()
-                    .str.lower()
-                    == lifecycle.strip().lower()
-                )
-            ids = set(head_df.loc[cond, "case:concept:name"].unique())
-            matched_cases = case_stats[case_stats["case_id"].isin(ids)].reset_index(
-                drop=True
-            )
-            rule_label = f"Starts With '{activity}'"
+            ids = sub["case:concept:name"].unique()
         else:
-            raise ValueError(f"Unsupported filter mode: {mode}")
+            sub = df if lc_mask is None else df[lc_mask]
+            ids = sub.loc[sub["concept:name"].eq(activity), "case:concept:name"].unique()
+        matches = case_stats["case_id"].isin(ids)
+        if mode == "not_contains":
+            matches = ~matches
+        matched_cases = case_stats[matches].reset_index(drop=True)
 
-    if use_lc:
-        rule_label += f" ({lifecycle})"
+    if lc_label != "All":
+        rule_label += f" ({lc_label})"
 
     count = int(len(matched_cases))
     pct = (count / total_cases * 100.0) if total_cases else 0.0
@@ -359,7 +366,8 @@ def filter_by_activity_rule(
         "rule_label": rule_label,
         "mode": mode,
         "activity": activity,
-        "lifecycle": lifecycle if use_lc else "All",
+        "lifecycle": lc_label,
+        "lifecycle_notice": lifecycle_notice,
         "case_count": count,
         "total_cases": total_cases,
         "case_pct": pct,
@@ -389,28 +397,20 @@ def filter_rework_and_resource(
     target_norm = activity.strip().lower()
     act_df = df[act_norm == target_norm].copy()
 
-    has_lifecycle = "lifecycle:transition" in df.columns
-    use_lc = has_lifecycle and lifecycle and lifecycle.lower() != "all"
-    if use_lc:
-        lc_norm = (
-            act_df["lifecycle:transition"]
-            .fillna("")
-            .astype(str)
-            .str.strip()
-            .str.lower()
-        )
-        filtered_events = act_df[lc_norm == lifecycle.strip().lower()].copy()
-        lc_label = lifecycle
+    lc_mask, lifecycle_notice = lifecycle_mask(act_df, lifecycle)
+    if lc_mask is not None:
+        filtered_events = act_df[lc_mask]
+    elif lifecycle_notice:
+        filtered_events = act_df.iloc[:0]
     else:
-        filtered_events = act_df.copy()
-        lc_label = "All"
+        filtered_events = act_df
+    lc_label = (lifecycle or "").strip() if lc_mask is not None or lifecycle_notice else "All"
+    has_resource = "org:resource" in filtered_events.columns
+    exclusion_applied = same_resource and has_resource and exclude_empty_resource
 
     all_lc_counts = act_df.groupby("case:concept:name").size()
 
     if not same_resource:
-        if exclude_empty_resource and "org:resource" in filtered_events.columns:
-            # Keep all events for case-level repetition unless user is filtering by resource
-            pass
         counts = filtered_events.groupby("case:concept:name").size()
         qualifying_ids = counts[counts >= min_count].index.astype(str).tolist()
 
@@ -418,13 +418,11 @@ def filter_rework_and_resource(
         for cid in qualifying_ids:
             c_ev = filtered_events[filtered_events["case:concept:name"] == cid]
             res_list = (
-                c_ev["org:resource"].fillna("MISSING").astype(str).tolist()
+                c_ev["org:resource"].astype("string").fillna("MISSING").tolist()
                 if "org:resource" in c_ev.columns
                 else []
             )
-            ts_list = [
-                ts.strftime("%Y-%m-%d %H:%M:%S") for ts in c_ev["time:timestamp"]
-            ]
+            ts_list = [ts.isoformat(sep=" ") for ts in c_ev["time:timestamp"]]
             rows.append(
                 {
                     "case_id": cid,
@@ -455,33 +453,25 @@ def filter_rework_and_resource(
         evidence_indices: List[int] = []
         case_total_matches = filtered_events.groupby("case:concept:name").size()
 
-        if "org:resource" in filtered_events.columns:
-            res_series = (
-                filtered_events["org:resource"].fillna("").astype(str).str.strip()
-            )
-            if exclude_empty_resource:
+        if has_resource:
+            res_series = _normalized_resources(filtered_events["org:resource"])
+            work_df = filtered_events.assign(**{"@@clean_resource": res_series})
+            if exclusion_applied:
                 valid_mask = ~act_res_res_invalid(res_series)
-                work_df = filtered_events[valid_mask].copy()
-                work_df["@@clean_resource"] = res_series[valid_mask]
-            else:
-                work_df = filtered_events.copy()
-                work_df["@@clean_resource"] = res_series.replace("", "MISSING")
+                work_df = work_df[valid_mask]
 
             if not work_df.empty:
                 grouped_res = work_df.groupby(
-                    ["case:concept:name", "@@clean_resource"], sort=False
+                    ["case:concept:name", "@@clean_resource"], sort=False, dropna=False
                 )
                 for (cid, res_id), grp in grouped_res:
                     if len(grp) >= min_count:
                         evidence_indices.extend(grp.index.tolist())
-                        ts_list = [
-                            ts.strftime("%Y-%m-%d %H:%M:%S")
-                            for ts in grp["time:timestamp"]
-                        ]
+                        ts_list = [ts.isoformat(sep=" ") for ts in grp["time:timestamp"]]
                         rows.append(
                             {
                                 "case_id": str(cid),
-                                "resource": str(res_id),
+                                "resource": str(res_id) if pd.notna(res_id) else "MISSING",
                                 "same_resource_occurrences": int(len(grp)),
                                 "total_case_occurrences": int(
                                     case_total_matches.get(cid, len(grp))
@@ -513,18 +503,23 @@ def filter_rework_and_resource(
             else filtered_events.iloc[0:0].copy()
         )
 
-    distinct_resources = (
-        int(evidence_df["org:resource"].dropna().nunique())
-        if ("org:resource" in evidence_df.columns and not evidence_df.empty)
-        else 0
-    )
+    distinct_resources = 0
+    if has_resource:
+        resources = _normalized_resources(evidence_df["org:resource"])
+        if same_resource and not exclusion_applied:
+            distinct_resources = int(resources.nunique(dropna=False))
+        else:
+            distinct_resources = int(resources[~act_res_res_invalid(resources)].nunique())
 
     return {
         "activity": activity,
         "lifecycle": lc_label,
+        "lifecycle_notice": lifecycle_notice,
         "min_count": min_count,
         "same_resource": same_resource,
         "exclude_empty_resource": exclude_empty_resource,
+        "resource_exclusion_applied": exclusion_applied,
+        "has_resource": has_resource,
         "case_count": unique_cases,
         "total_cases": total_cases,
         "case_pct": round(unique_cases / total_cases * 100.0, 4)
@@ -547,25 +542,22 @@ def filter_sequence_relation(
 ) -> Dict[str, Any]:
     """General sequence filter checking if `first_activity` is followed by `second_activity`.
 
-    Relations:
-      - 'eventually_follows': exists i < j in trace with event[i] == first and event[j] == second
-      - 'directly_follows': exists i in trace with event[i] == first and event[i + 1] == second
+    Relations and activity counts use the lifecycle-selected events. Witness
+    steps and events_between refer to the full normalized trace.
     """
+    if relation not in ("eventually_follows", "directly_follows"):
+        raise ValueError(f"Unsupported sequence relation: {relation}")
     total_cases = int(len(case_stats))
     duration_map = dict(zip(case_stats["case_id"], case_stats["duration_days"]))
     end_act_map = dict(zip(case_stats["case_id"], case_stats["end_activity"]))
 
-    work_df = df
-    if (
-        lifecycle
-        and lifecycle.lower() != "all"
-        and "lifecycle:transition" in df.columns
-    ):
-        lc_mask = (
-            df["lifecycle:transition"].fillna("").astype(str).str.strip().str.lower()
-            == lifecycle.strip().lower()
-        )
+    lc_mask, lifecycle_notice = lifecycle_mask(df, lifecycle)
+    if lc_mask is not None:
         work_df = df[lc_mask]
+    elif lifecycle_notice:
+        work_df = df.iloc[:0]
+    else:
+        work_df = df
 
     cases_with_first = set(
         work_df.loc[
@@ -582,16 +574,19 @@ def filter_sequence_relation(
     witness_rows = []
     if candidate_ids:
         sub = work_df[work_df["case:concept:name"].isin(candidate_ids)].copy()
-        sub["@@pos_in_case"] = sub.groupby("case:concept:name").cumcount()
+        if lc_mask is not None:
+            full_positions = df.groupby("case:concept:name", sort=False).cumcount()
+            sub["@@pos_in_case"] = full_positions.loc[sub.index]
+        else:
+            sub["@@pos_in_case"] = sub.groupby("case:concept:name", sort=False).cumcount()
+        first_rows = sub[sub["concept:name"] == first_activity]
+        second_rows = sub[sub["concept:name"] == second_activity]
+        first_counts = first_rows.groupby("case:concept:name", sort=False).size()
+        second_counts = second_rows.groupby("case:concept:name", sort=False).size()
 
         if relation == "eventually_follows":
-            first_rows = sub[sub["concept:name"] == first_activity]
-            second_rows = sub[sub["concept:name"] == second_activity]
-
             earliest_first = first_rows.groupby("case:concept:name", sort=False).first()
             latest_second = second_rows.groupby("case:concept:name", sort=False).last()
-            first_counts = first_rows.groupby("case:concept:name").size()
-            second_counts = second_rows.groupby("case:concept:name").size()
 
             joined = pd.merge(
                 earliest_first[["@@pos_in_case", "time:timestamp"]],
@@ -615,21 +610,23 @@ def filter_sequence_relation(
                     {
                         "case_id": cid_str,
                         "first_step": pos_i + 1,
-                        "first_timestamp": ts_i.strftime("%Y-%m-%d %H:%M:%S"),
+                        "first_timestamp": ts_i.isoformat(sep=" "),
                         "second_step": pos_j + 1,
-                        "second_timestamp": ts_j.strftime("%Y-%m-%d %H:%M:%S"),
+                        "second_timestamp": ts_j.isoformat(sep=" "),
                         "events_between": int(pos_j - pos_i - 1),
-                        "first_activity_count": int(first_counts.get(cid, 1)),
-                        "second_activity_count": int(second_counts.get(cid, 1)),
+                        "first_activity_count": int(first_counts[cid]),
+                        "second_activity_count": int(second_counts[cid]),
                         "end_activity": str(end_act_map.get(cid_str, "")),
                         "duration_days": round(
                             float(duration_map.get(cid_str, 0.0)), 2
                         ),
                     }
                 )
-        elif relation == "directly_follows":
-            sub["@@next_act"] = sub.groupby("case:concept:name")["concept:name"].shift(-1)
-            sub["@@next_ts"] = sub.groupby("case:concept:name")["time:timestamp"].shift(-1)
+        else:
+            grouped = sub.groupby("case:concept:name", sort=False)
+            sub["@@next_act"] = grouped["concept:name"].shift(-1)
+            sub["@@next_ts"] = grouped["time:timestamp"].shift(-1)
+            sub["@@next_pos"] = grouped["@@pos_in_case"].shift(-1)
             df_matches = sub[
                 (sub["concept:name"] == first_activity)
                 & (sub["@@next_act"] == second_activity)
@@ -640,28 +637,25 @@ def filter_sequence_relation(
             for cid, row in first_match_per_case.iterrows():
                 cid_str = str(cid)
                 pos_i = int(row["@@pos_in_case"])
+                pos_j = int(row["@@next_pos"])
                 ts_i = row["time:timestamp"]
                 ts_j = row["@@next_ts"]
                 witness_rows.append(
                     {
                         "case_id": cid_str,
                         "first_step": pos_i + 1,
-                        "first_timestamp": ts_i.strftime("%Y-%m-%d %H:%M:%S"),
-                        "second_step": pos_i + 2,
-                        "second_timestamp": ts_j.strftime("%Y-%m-%d %H:%M:%S")
-                        if pd.notna(ts_j)
-                        else "",
-                        "events_between": 0,
-                        "first_activity_count": 1,
-                        "second_activity_count": 1,
+                        "first_timestamp": ts_i.isoformat(sep=" "),
+                        "second_step": pos_j + 1,
+                        "second_timestamp": ts_j.isoformat(sep=" "),
+                        "events_between": pos_j - pos_i - 1,
+                        "first_activity_count": int(first_counts[cid]),
+                        "second_activity_count": int(second_counts[cid]),
                         "end_activity": str(end_act_map.get(cid_str, "")),
                         "duration_days": round(
                             float(duration_map.get(cid_str, 0.0)), 2
                         ),
                     }
                 )
-        else:
-            raise ValueError(f"Unsupported sequence relation: {relation}")
 
     witness_df = pd.DataFrame(
         witness_rows,
@@ -686,6 +680,7 @@ def filter_sequence_relation(
         "second_activity": second_activity,
         "relation": relation,
         "lifecycle": lifecycle,
+        "lifecycle_notice": lifecycle_notice,
         "case_count": matched_count,
         "denominator_total_cases": total_cases,
         "percentage": pct,
@@ -832,6 +827,12 @@ def analyze_11_15_and_11_18(
     res_18["filter_rule"] = (
         f"activity == '{target_activity}' AND lifecycle == 'complete' (>= 2 by same resource)"
     )
+    for result in (res_15, res_18):
+        notice = result["lifecycle_notice"]
+        if notice:
+            result["filter_rule"] += f" | {notice}"
+    if not res_18["has_resource"]:
+        res_18["filter_rule"] += " | Resource attribute missing"
     return res_15, res_18
 
 
@@ -968,12 +969,7 @@ def get_case_trace(df: pd.DataFrame, case_id: str) -> pd.DataFrame:
 
     out = pd.DataFrame()
     out["step"] = np.arange(1, len(sub) + 1, dtype=np.int64)
-    out["timestamp"] = (
-        sub["time:timestamp"]
-        .dt.strftime("%Y-%m-%d %H:%M:%S.%f")
-        .str.slice(0, 23)
-        .to_numpy()
-    )
+    out["timestamp"] = sub["time:timestamp"].map(lambda ts: ts.isoformat(sep=" ")).to_numpy()
     out["activity"] = sub["concept:name"].astype(str).to_numpy()
     out["lifecycle"] = (
         sub["lifecycle:transition"].fillna("").astype(str).to_numpy()

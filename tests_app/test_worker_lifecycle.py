@@ -16,7 +16,7 @@ from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QApplication, QMessageBox
 
 from bpic17_app.analyzer import run_full_analysis
-from bpic17_app.discovery import DiscoveryResult, GraphNode
+from bpic17_app.discovery import DiscoveryResult, GraphNode, discover_process_model
 from bpic17_app.gui import AnalysisWorker, DiscoveryWorker, MainWindow
 
 
@@ -104,12 +104,16 @@ class TestWorkerLifecycle(unittest.TestCase):
 
         def discover(df, *parameters):
             worker_threads.append(threading.get_ident())
+            return discover_process_model(df, *parameters)
+
+        def discover_dfg(df):
             df["worker_only"] = 1
-            return model(df.attrs["test_dataset"])
+            return {("A", "B"): 1}, {"A": 1}, {"B": 1}
 
         with (
             patch("bpic17_app.gui.run_full_analysis", return_value=self.datasets["A.xes"]),
             patch("bpic17_app.gui.discover_process_model", side_effect=discover) as miner,
+            patch("bpic17_app.discovery.pm4py.discover_dfg", side_effect=discover_dfg),
             patch("bpic17_app.gui.filter_by_activity_rule") as outcome,
             patch("bpic17_app.gui.filter_rework_and_resource") as rework,
             patch("bpic17_app.gui.filter_sequence_relation") as sequence,
@@ -213,6 +217,17 @@ class TestWorkerLifecycle(unittest.TestCase):
         self.assertTrue(self.window.export_all_act.isEnabled())
         self.critical.assert_called_once()
         self.assert_workers_released()
+
+    def test_resource_exclusion_control_applies_only_to_same_resource(self):
+        self.dataset_a()
+        self.assertFalse(self.window.rw_exclude_empty_chk.isEnabled())
+        self.assertIn("Case counts include unidentified", self.window.rw_card_resources.sub_lbl.text())
+        self.window.rw_scope_combo.setCurrentIndex(1)
+        self.assertTrue(self.window.rw_exclude_empty_chk.isEnabled())
+        self.window.apply_rework_filter()
+        self.assertIn("Excluding unidentified", self.window.rw_card_resources.sub_lbl.text())
+        self.window.rw_scope_combo.setCurrentIndex(0)
+        self.assertFalse(self.window.rw_exclude_empty_chk.isEnabled())
 
     def test_empty_discovery_clears_all_previous_metrics_and_graph(self):
         empty = DiscoveryResult(

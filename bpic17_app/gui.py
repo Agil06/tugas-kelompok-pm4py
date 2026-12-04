@@ -344,13 +344,8 @@ class DiscoveryWorker(QThread):
         try:
             if self.isInterruptionRequested():
                 return
-            # PM4Py may add columns to its input during discovery.
             assert self._df is not None
-            df = self._df.copy()
-            self._df = None
-            if self.isInterruptionRequested():
-                return
-            result = discover_process_model(df, *self.request.parameters)
+            result = discover_process_model(self._df, *self.request.parameters)
             if not self.isInterruptionRequested():
                 self.result = result
         except Exception as exc:
@@ -807,6 +802,9 @@ class MainWindow(QMainWindow):
 
         self.rw_exclude_empty_chk = QCheckBox("Exclude Empty / UNKNOWN Resource")
         self.rw_exclude_empty_chk.setChecked(True)
+        self.rw_exclude_empty_chk.setToolTip("Applies to the Same Resource scope.")
+        self.rw_exclude_empty_chk.setEnabled(False)
+        self.rw_scope_combo.currentIndexChanged.connect(self._sync_rework_resource_options)
         flayout.addWidget(self.rw_exclude_empty_chk)
 
         self.rw_apply_btn = QPushButton("Apply Filter")
@@ -876,7 +874,7 @@ class MainWindow(QMainWindow):
             "Eventually Followed By (A ... → B, i < j)", "eventually_follows"
         )
         self.seq_rel_combo.addItem(
-            "Directly Followed By (A → B, j = i + 1)", "directly_follows"
+            "Directly Followed By (adjacent after lifecycle filtering)", "directly_follows"
         )
         flayout.addWidget(self.seq_rel_combo)
 
@@ -912,7 +910,7 @@ class MainWindow(QMainWindow):
         layout.addLayout(cards_row)
 
         self.seq_witness_table = SearchableTableWidget(
-            "Matching Cases & Witness Event Pairs (First A Position/Timestamp → Later B Position/Timestamp)",
+            "Witness Pairs (Steps and Events Between in the Full Trace)",
             enable_inspect_btn=True,
         )
         self.seq_witness_table.case_selected.connect(self.open_case_in_explorer)
@@ -935,7 +933,7 @@ class MainWindow(QMainWindow):
 
         banner = QLabel(
             "<b>Cycle Time Distribution & Fast / Slow Case Comparison:</b> "
-            "Split the event log by a duration threshold to compare activity frequencies and identify process bottlenecks."
+            "Compare the share of cases containing each activity below and at or above the duration threshold."
         )
         banner.setWordWrap(True)
         top_row.addWidget(banner, stretch=1)
@@ -995,7 +993,7 @@ class MainWindow(QMainWindow):
         splitter.setSizes([580, 740])
         layout.addWidget(splitter, stretch=1)
 
-        self.tabs.addTab(tab, "Duration && Bottlenecks")
+        self.tabs.addTab(tab, "Duration && Activity Prevalence")
 
     # ------------------------------------------------------------------
     # Tab 6: Case Explorer
@@ -1067,7 +1065,7 @@ class MainWindow(QMainWindow):
         flayout.addWidget(QLabel("<b>Algorithm:</b>"))
         self.disc_algo_combo = QComboBox()
         self.disc_algo_combo.addItem("DFG (Frequency)", "dfg_frequency")
-        self.disc_algo_combo.addItem("DFG (Performance)", "dfg_performance")
+        self.disc_algo_combo.addItem("DFG (Elapsed Gaps)", "dfg_performance")
         self.disc_algo_combo.addItem("Alpha Miner", "alpha")
         self.disc_algo_combo.addItem("Heuristics Miner", "heuristics")
         self.disc_algo_combo.addItem("Inductive Miner (Petri Net)", "inductive_petri")
@@ -1314,18 +1312,17 @@ class MainWindow(QMainWindow):
 
         self.rw_lifecycle_combo.blockSignals(True)
         self.rw_lifecycle_combo.clear()
-        for lc in lifecycles:
-            self.rw_lifecycle_combo.addItem(lc)
+        self.rw_lifecycle_combo.addItems(lifecycles or ["complete"])
         self.rw_lifecycle_combo.addItem("All")
         idx_comp = self.rw_lifecycle_combo.findText("complete", Qt.MatchFixedString)
         if idx_comp >= 0:
             self.rw_lifecycle_combo.setCurrentIndex(idx_comp)
         self.rw_lifecycle_combo.blockSignals(False)
+        self._sync_rework_resource_options()
 
         self.disc_lifecycle_combo.blockSignals(True)
         self.disc_lifecycle_combo.clear()
-        for lc in lifecycles:
-            self.disc_lifecycle_combo.addItem(lc)
+        self.disc_lifecycle_combo.addItems(lifecycles or ["complete"])
         self.disc_lifecycle_combo.addItem("All")
         idx_disc_comp = self.disc_lifecycle_combo.findText("complete", Qt.MatchFixedString)
         if idx_disc_comp >= 0:
@@ -1352,11 +1349,27 @@ class MainWindow(QMainWindow):
         # Tab 1: Overview
         lc_str = ", ".join(lifecycles) if lifecycles else "None"
         attrs_str = ", ".join(v["attributes"])
+        quality = v.get("quality", {})
+        quality_note = ""
+        if quality.get("rejected_events"):
+            case_ids = quality["rejected_case_ids"]
+            shown_case_ids = ", ".join(escape(case_id) for case_id in case_ids[:5])
+            quality_note = (
+                f"<br><b>Excluded:</b> {quality['rejected_events']:,} events "
+                f"({quality['rejected_cases']:,} affected cases, "
+                f"{quality['unassigned_events']:,} events without a case ID). "
+                f"Invalid activity: {quality['invalid_activity_events']:,} events. "
+                f"Invalid timestamp: {quality['invalid_timestamp_events']:,} events."
+            )
+            if shown_case_ids:
+                suffix = ", …" if len(case_ids) > 5 else ""
+                quality_note += f" Affected case IDs: <code>{shown_case_ids}{suffix}</code>"
         self.validation_banner.setText(
-            f"<b>Status:</b> {v['status']} | <b>File:</b> <code>{v['file_path']}</code><br>"
-            f"<b>Event Attributes ({len(v['attributes'])}):</b> <code>{attrs_str}</code><br>"
-            f"<b>Lifecycle Transitions:</b> <code>{lc_str}</code> | "
-            f"<b>Resource Attribute (org:resource):</b> <code>{v['has_resource']}</code>"
+            f"<b>Status:</b> {v['status']} | <b>File:</b> <code>{escape(v['file_path'])}</code><br>"
+            f"<b>Event Attributes ({len(v['attributes'])}):</b> <code>{escape(attrs_str)}</code><br>"
+            f"<b>Lifecycle Transitions:</b> <code>{escape(lc_str)}</code> | "
+            f"<b>Resource Attribute (org:resource):</b> <code>{v['has_resource']}</code> | "
+            f"<b>Event timestamps:</b> UTC{quality_note}"
         )
         self.ov_card_cases.set_metrics(f"{ov['total_cases']:,}", "100% of active log")
         self.ov_card_events.set_metrics(
@@ -1460,7 +1473,9 @@ class MainWindow(QMainWindow):
             )
         self.current_outcome_result = res
 
-        self.out_card_rule.set_metrics(res["rule_label"], f"Lifecycle: {res['lifecycle']}")
+        self.out_card_rule.set_metrics(
+            res["rule_label"], res["lifecycle_notice"] or f"Lifecycle: {res['lifecycle']}"
+        )
         self.out_card_cases.set_metrics(
             f"{res['case_count']:,} cases",
             f"{res['case_pct']:.2f}% of {res['total_cases']:,} cases",
@@ -1504,6 +1519,14 @@ class MainWindow(QMainWindow):
     # ------------------------------------------------------------------
     # Tab 3 Handlers (Rework & Resource Filter)
     # ------------------------------------------------------------------
+    @Slot()
+    def _sync_rework_resource_options(self) -> None:
+        self.rw_exclude_empty_chk.setEnabled(
+            self.bundle is not None
+            and self.bundle.validation["has_resource"]
+            and bool(self.rw_scope_combo.currentData())
+        )
+
     def apply_rework_filter(self) -> None:
         if not self.bundle:
             return
@@ -1520,7 +1543,7 @@ class MainWindow(QMainWindow):
             act.strip().lower() == preset["activity"].strip().lower()
             and lc.strip().lower() == preset["lifecycle"].strip().lower()
             and min_cnt == preset["min_count"]
-            and excl_empty == preset["exclude_empty_resource"]
+            and (not same_res or excl_empty == preset["exclude_empty_resource"])
         ):
             res = preset
             # Presets expose legacy column names. Keep the interactive schema.
@@ -1543,10 +1566,13 @@ class MainWindow(QMainWindow):
             cases_table = res["cases_table"]
 
         scope_str = "Same Resource" if same_res else "Any Resource"
-        self.rw_card_cases.set_metrics(
-            f"{res['case_count']:,} cases",
-            f"≥ {min_cnt} occurrences ({lc}, {scope_str})",
-        )
+        if same_res and not res["has_resource"]:
+            self.rw_card_cases.set_metrics("Unavailable", "Same Resource needs a resource attribute")
+        else:
+            self.rw_card_cases.set_metrics(
+                f"{res['case_count']:,} cases",
+                res["lifecycle_notice"] or f"≥ {min_cnt} occurrences ({lc}, {scope_str})",
+            )
         self.rw_card_share.set_metrics(
             f"{res['case_pct']:.4f}%",
             f"{res['case_count']:,} / {res['total_cases']:,} cases",
@@ -1555,10 +1581,19 @@ class MainWindow(QMainWindow):
             f"{res['evidence_event_count']:,} events",
             f"Activity: {act}",
         )
-        self.rw_card_resources.set_metrics(
-            f"{res['distinct_resources']:,} resources",
-            "Excluding empty/UNKNOWN" if excl_empty else "Including all",
-        )
+        if not res["has_resource"]:
+            resource_value = "—"
+            resource_note = "Resource attribute missing"
+        elif not same_res:
+            resource_value = f"{res['distinct_resources']:,} known resources"
+            resource_note = "Case counts include unidentified resources"
+        elif res["resource_exclusion_applied"]:
+            resource_value = f"{res['distinct_resources']:,} resources"
+            resource_note = "Excluding unidentified resources"
+        else:
+            resource_value = f"{res['distinct_resources']:,} resource groups"
+            resource_note = "Includes unidentified groups"
+        self.rw_card_resources.set_metrics(resource_value, resource_note)
         self.rw_cases_table.set_dataframe(cases_table)
 
         ev_df = res["evidence_events"]
@@ -1616,8 +1651,9 @@ class MainWindow(QMainWindow):
             )
 
         rel_symbol = "... →" if rel == "eventually_follows" else "→"
+        pattern = f"{act_a} {rel_symbol} {act_b} · Lifecycle {lc}"
         self.seq_card_ans.set_metrics(
-            res["answer_yes_no"], f"{act_a} {rel_symbol} {act_b}"
+            res["answer_yes_no"], res["lifecycle_notice"] or pattern
         )
         self.seq_card_count.set_metrics(
             f"{res['case_count']:,} cases", "Matching cases (Numerator)"
@@ -1922,8 +1958,11 @@ class MainWindow(QMainWindow):
                 self._set_discovery_status(f"Discovery failed: {error}")
             elif result is not None:
                 self._apply_discovery_result(result)
-                self._applied_discovery = worker.request
-                self._set_discovery_status("" if result.nodes else "No model for this selection.")
+                self._applied_discovery = worker.request if result.nodes else None
+                detail = result.notice
+                if not result.nodes:
+                    detail = f"No model for this selection. {detail}".strip()
+                self._set_discovery_status(detail)
         self._start_pending_discovery()
         self._update_job_actions()
 

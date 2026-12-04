@@ -4,10 +4,22 @@ from __future__ import annotations
 
 from collections import defaultdict
 from dataclasses import dataclass, field
+from math import isfinite
 from typing import Any, Dict, List, Optional, Set, Tuple
 
 import pandas as pd
 import pm4py
+
+from bpic17_app.analyzer import (
+    LIFECYCLE_COLUMN,
+    REQUIRED_COLUMNS,
+    lifecycle_mask,
+    normalize_timestamps,
+)
+
+START_NODE_ID = "boundary::start"
+END_NODE_ID = "boundary::end"
+PM4PY_START_TIMESTAMP = "start_timestamp"
 
 
 @dataclass
@@ -40,18 +52,36 @@ class DiscoveryResult:
     table_df: pd.DataFrame
     kpis: List[Tuple[str, str, str]] = field(default_factory=list)
     direction: str = "LR"
+    notice: str = ""
 
 
-def _format_duration(seconds: float) -> str:
-    if seconds is None or pd.isna(seconds) or seconds <= 0:
+def _activity_node_id(activity: str) -> str:
+    return f"activity::{activity}"
+
+
+def _format_duration(seconds: Optional[float]) -> str:
+    if seconds is None:
+        return "Unavailable"
+    if seconds == 0:
         return "0 s"
+    sign = "−" if seconds < 0 else ""
+    seconds = abs(seconds)
     if seconds >= 86400:
-        return f"{seconds / 86400.0:.1f} d"
+        return f"{sign}{seconds / 86400.0:.1f} d"
     if seconds >= 3600:
-        return f"{seconds / 3600.0:.1f} h"
+        return f"{sign}{seconds / 3600.0:.1f} h"
     if seconds >= 60:
-        return f"{seconds / 60.0:.1f} m"
-    return f"{seconds:.1f} s"
+        return f"{sign}{seconds / 60.0:.1f} m"
+    return f"{sign}{seconds:.1f} s"
+
+
+def _performance_mean(value: Any) -> Optional[float]:
+    if isinstance(value, dict):
+        value = value.get("mean")
+    if value is None or pd.isna(value):
+        return None
+    seconds = float(value)
+    return seconds if isfinite(seconds) else None
 
 
 def prepare_discovery_log(
@@ -59,27 +89,20 @@ def prepare_discovery_log(
     lifecycle: str = "complete",
     top_k_variants: int = 20,
 ) -> Tuple[pd.DataFrame, int, int]:
-    """Filter log by lifecycle and optional top-K variants before running miners."""
+    """Give PM4Py an owned projection with only discovery and ordering attributes."""
     total_cases = int(df["case:concept:name"].nunique())
-    sub = df
-    if (
-        lifecycle
-        and lifecycle.lower() != "all"
-        and "lifecycle:transition" in df.columns
-    ):
-        mask = (
-            df["lifecycle:transition"]
-            .fillna("")
-            .astype(str)
-            .str.strip()
-            .str.lower()
-            == lifecycle.strip().lower()
-        )
-        filtered = df[mask]
-        if not filtered.empty:
-            sub = filtered
-
-    if top_k_variants and top_k_variants > 0:
+    columns = list(REQUIRED_COLUMNS)
+    columns.extend(
+        column for column in (LIFECYCLE_COLUMN, PM4PY_START_TIMESTAMP, "@@index")
+        if column in df.columns
+    )
+    mask, notice = lifecycle_mask(df, lifecycle)
+    if notice:
+        return df.iloc[:0].loc[:, columns].copy(), 0, total_cases
+    sub = df.loc[:, columns].copy() if mask is None else df.loc[mask, columns].copy()
+    if PM4PY_START_TIMESTAMP in sub:
+        sub[PM4PY_START_TIMESTAMP] = normalize_timestamps(sub[PM4PY_START_TIMESTAMP])
+    if top_k_variants and top_k_variants > 0 and not sub.empty:
         sub = pm4py.filter_variants_top_k(sub, int(top_k_variants))
 
     kept_cases = int(sub["case:concept:name"].nunique()) if not sub.empty else 0
@@ -333,12 +356,14 @@ def discover_process_model(
         df, lifecycle=lifecycle, top_k_variants=top_k_variants
     )
     if sub_df.empty:
+        _, notice = lifecycle_mask(df, lifecycle)
         return DiscoveryResult(
             algorithm=algorithm,
             nodes=[],
             edges=[],
             table_df=pd.DataFrame(),
             kpis=[("Cases Used", "0", f"of {total_cases:,}")],
+            notice=notice or "No events available for discovery.",
         )
 
     act_counts = sub_df["concept:name"].value_counts().to_dict()
@@ -349,9 +374,16 @@ def discover_process_model(
     # 1. DFG (Frequency or Performance)
     # ------------------------------------------------------------------
     if algorithm in ("dfg_frequency", "dfg_performance"):
+        has_start_timestamp = PM4PY_START_TIMESTAMP in sub_df.columns
+        if has_start_timestamp:
+            # Use the pandas DFG adapter's chronology for endpoint counts as well.
+            sub_df = sub_df.sort_values(
+                ["case:concept:name", PM4PY_START_TIMESTAMP, "time:timestamp"]
+            )
         freq_dfg, start_acts, end_acts = pm4py.discover_dfg(sub_df)
         perf_dfg: Dict[Tuple[str, str], Any] = {}
-        if algorithm == "dfg_performance":
+        is_performance = algorithm == "dfg_performance"
+        if is_performance:
             perf_dfg, _, _ = pm4py.discover_performance_dfg(sub_df)
 
         filtered_edges = [
@@ -371,14 +403,14 @@ def discover_process_model(
             used_acts = set(act_counts.keys())
 
         nodes: List[GraphNode] = [
-            GraphNode(id="__START__", label="Start", kind="start", detail="Process Start"),
-            GraphNode(id="__END__", label="End", kind="end", detail="Process End"),
+            GraphNode(id=START_NODE_ID, label="Start", kind="start", detail="Process Start"),
+            GraphNode(id=END_NODE_ID, label="End", kind="end", detail="Process End"),
         ]
         for act in sorted(used_acts):
             cnt = int(act_counts.get(act, 0))
             nodes.append(
                 GraphNode(
-                    id=act,
+                    id=_activity_node_id(act),
                     label=act,
                     kind="activity",
                     subtitle=f"{cnt:,}",
@@ -390,23 +422,18 @@ def discover_process_model(
         edges: List[GraphEdge] = []
         table_rows = []
 
-        max_freq = max((cnt for _, cnt in filtered_edges), default=1)
-        perf_means: Dict[Tuple[str, str], float] = {}
-        if algorithm == "dfg_performance":
-            for pair, _ in filtered_edges:
-                val = perf_dfg.get(pair, 0.0)
-                if isinstance(val, dict):
-                    perf_means[pair] = float(val.get("mean", 0.0))
-                else:
-                    perf_means[pair] = float(val or 0.0)
-        max_perf = max(perf_means.values(), default=1.0) or 1.0
+        max_freq = max((cnt for _, cnt in filtered_edges), default=None)
+        perf_means = {
+            pair: _performance_mean(perf_dfg.get(pair)) for pair, _ in filtered_edges
+        } if is_performance else {}
+        max_perf = max((val for val in perf_means.values() if val is not None), default=None)
 
         for a, cnt in start_acts.items():
             if a in used_acts and cnt >= min_edge_freq:
                 edges.append(
                     GraphEdge(
-                        source="__START__",
-                        target=a,
+                        source=START_NODE_ID,
+                        target=_activity_node_id(a),
                         label=f"{cnt:,}",
                         weight=float(cnt),
                         heat=0.2,
@@ -415,22 +442,24 @@ def discover_process_model(
                 )
 
         for (a, b), cnt in filtered_edges:
-            if algorithm == "dfg_performance":
-                mean_sec = perf_means.get((a, b), 0.0)
-                heat = min(mean_sec / max_perf, 1.0)
+            if is_performance:
+                mean_sec = perf_means[(a, b)]
+                heat = max(0.0, mean_sec / max_perf) if (
+                    mean_sec is not None and max_perf is not None and max_perf > 0
+                ) else 0.0
                 lbl = _format_duration(mean_sec)
-                detail = f"{a} → {b} | Mean: {lbl} | Freq: {cnt:,}"
+                detail = f"{a} → {b} | Mean elapsed gap: {lbl} | Freq: {cnt:,}"
                 table_rows.append(
                     {
                         "source": a,
                         "target": b,
                         "frequency": int(cnt),
-                        "mean_hours": round(mean_sec / 3600.0, 2),
-                        "mean_days": round(mean_sec / 86400.0, 3),
+                        "mean_hours": round(mean_sec / 3600.0, 2) if mean_sec is not None else None,
+                        "mean_days": round(mean_sec / 86400.0, 3) if mean_sec is not None else None,
                     }
                 )
             else:
-                heat = min(cnt / max_freq, 1.0)
+                heat = cnt / max_freq if max_freq else 0.0
                 lbl = f"{cnt:,}"
                 detail = f"{a} → {b} | Freq: {cnt:,}"
                 table_rows.append(
@@ -442,8 +471,8 @@ def discover_process_model(
                 )
             edges.append(
                 GraphEdge(
-                    source=a,
-                    target=b,
+                    source=_activity_node_id(a),
+                    target=_activity_node_id(b),
                     label=lbl,
                     weight=float(cnt),
                     heat=heat,
@@ -455,8 +484,8 @@ def discover_process_model(
             if a in used_acts and cnt >= min_edge_freq:
                 edges.append(
                     GraphEdge(
-                        source=a,
-                        target="__END__",
+                        source=_activity_node_id(a),
+                        target=END_NODE_ID,
                         label=f"{cnt:,}",
                         weight=float(cnt),
                         heat=0.2,
@@ -465,22 +494,47 @@ def discover_process_model(
                 )
 
         compute_sugiyama_layout(nodes, edges, direction="LR")
-        table_df = pd.DataFrame(table_rows)
+        columns = ["source", "target", "frequency"]
+        if is_performance:
+            columns.extend(["mean_hours", "mean_days"])
+        table_df = pd.DataFrame(table_rows, columns=columns)
         if not table_df.empty:
-            sort_col = "mean_days" if algorithm == "dfg_performance" else "frequency"
+            sort_col = "mean_days" if is_performance else "frequency"
             table_df = table_df.sort_values(sort_col, ascending=False).reset_index(
                 drop=True
             )
+
+        notices = []
+        if len(filtered_edges) < len(freq_dfg):
+            notices.append(
+                f"Frequency threshold shows {len(filtered_edges):,} of {len(freq_dfg):,} activity pairs."
+            )
+        elif not freq_dfg:
+            notices.append("No directly-following activity pairs.")
+        boundary_count = len(start_acts) + len(end_acts)
+        shown_boundaries = len(edges) - len(filtered_edges)
+        if shown_boundaries < boundary_count:
+            notices.append(f"Shows {shown_boundaries:,} of {boundary_count:,} start and end links.")
+        peak_value = "—"
+        peak_description = "No eligible activity edges"
+        if filtered_edges:
+            if is_performance:
+                peak_value = _format_duration(max_perf)
+                peak_description = "Largest mean elapsed gap"
+            else:
+                peak_value = f"{max_freq:,}"
+                peak_description = "Highest edge frequency"
+        if is_performance:
+            target_time = (
+                "the next event's start timestamp" if has_start_timestamp else "the next event timestamp"
+            )
+            notices.append(f"Mean elapsed gap uses the source event timestamp and {target_time}.")
 
         kpis = [
             ("Cases Covered", f"{kept_cases:,}", f"{case_coverage:.1f}% of {total_cases:,}"),
             ("Activities", f"{len(used_acts):,}", f"Lifecycle: {lifecycle}"),
             ("DFG Edges", f"{len(filtered_edges):,}", f"Min freq ≥ {min_edge_freq:,}"),
-            (
-                "Peak Metric",
-                _format_duration(max_perf) if algorithm == "dfg_performance" else f"{max_freq:,}",
-                "Slowest edge" if algorithm == "dfg_performance" else "Highest edge freq",
-            ),
+            ("Peak Metric", peak_value, peak_description),
         ]
         return DiscoveryResult(
             algorithm=algorithm,
@@ -489,6 +543,7 @@ def discover_process_model(
             table_df=table_df,
             kpis=kpis,
             direction="LR",
+            notice=" ".join(notices),
         )
 
     # ------------------------------------------------------------------
@@ -515,7 +570,7 @@ def discover_process_model(
                     rel = "← (Causal B → A)"
                     causal_cnt += 1
                 elif ab > 0 and ba > 0:
-                    rel = "|| (Parallel)"
+                    rel = "|| (Bidirectional)"
                     parallel_cnt += 1
                 else:
                     continue
@@ -538,7 +593,7 @@ def discover_process_model(
             ("Cases Covered", f"{kept_cases:,}", f"{case_coverage:.1f}% of {total_cases:,}"),
             ("Places", f"{len(net.places):,}", f"Init: {len(im)} | Final: {len(fm)}"),
             ("Transitions", f"{len(net.transitions):,}", f"Arcs: {len(net.arcs):,}"),
-            ("Footprint Pairs", f"{causal_cnt:,} → | {parallel_cnt:,} ||", "Causal vs Parallel"),
+            ("Footprint Pairs", f"{causal_cnt:,} → | {parallel_cnt:,} ||", "One-way and bidirectional"),
         ]
         return DiscoveryResult(
             algorithm=algorithm,
@@ -547,6 +602,10 @@ def discover_process_model(
             table_df=rel_df,
             kpis=kpis,
             direction="LR",
+            notice=(
+                "Alpha treats bidirectional pairs as parallel evidence. "
+                "Short loops can produce the same pattern."
+            ),
         )
 
     # ------------------------------------------------------------------
@@ -561,15 +620,15 @@ def discover_process_model(
         )
 
         nodes = [
-            GraphNode(id="__START__", label="Start", kind="start", detail="Process Start"),
-            GraphNode(id="__END__", label="End", kind="end", detail="Process End"),
+            GraphNode(id=START_NODE_ID, label="Start", kind="start", detail="Process Start"),
+            GraphNode(id=END_NODE_ID, label="End", kind="end", detail="Process End"),
         ]
         used_acts = set(heu_net.nodes.keys())
         for act in sorted(used_acts):
             cnt = int(heu_net.activities_occurrences.get(act, act_counts.get(act, 0)))
             nodes.append(
                 GraphNode(
-                    id=act,
+                    id=_activity_node_id(act),
                     label=act,
                     kind="activity",
                     subtitle=f"{cnt:,}",
@@ -587,8 +646,8 @@ def discover_process_model(
                 if a in used_acts:
                     edges.append(
                         GraphEdge(
-                            source="__START__",
-                            target=a,
+                            source=START_NODE_ID,
+                            target=_activity_node_id(a),
                             label=f"{cnt:,}",
                             weight=float(cnt),
                             heat=0.2,
@@ -600,8 +659,8 @@ def discover_process_model(
                 if a in used_acts:
                     edges.append(
                         GraphEdge(
-                            source=a,
-                            target="__END__",
+                            source=_activity_node_id(a),
+                            target=END_NODE_ID,
                             label=f"{cnt:,}",
                             weight=float(cnt),
                             heat=0.2,
@@ -618,8 +677,8 @@ def discover_process_model(
                 dep = float(heu_net.dependency_matrix.get(act, {}).get(tgt, 0.0))
                 edges.append(
                     GraphEdge(
-                        source=act,
-                        target=tgt,
+                        source=_activity_node_id(act),
+                        target=_activity_node_id(tgt),
                         label=f"{freq:,} ({dep:.2f})",
                         weight=float(freq),
                         heat=max(0.0, min(dep, 1.0)),
@@ -644,12 +703,12 @@ def discover_process_model(
 
         kpis = [
             ("Cases Covered", f"{kept_cases:,}", f"{case_coverage:.1f}% of {total_cases:,}"),
-            ("Nodes", f"{len(used_acts):,}", f"Min occ ≥ {min_edge_freq:,}"),
-            ("Dependency Edges", f"{len(table_rows):,}", f"Threshold ≥ {dependency_threshold:.2f}"),
+            ("Nodes", f"{len(used_acts):,}", f"Min DFG occurrences setting: {min_edge_freq:,}"),
+            ("Dependency Edges", f"{len(table_rows):,}", f"Threshold setting: {dependency_threshold:.2f}"),
             (
                 "Avg Dependency",
-                f"{table_df['dependency_score'].mean():.3f}" if not table_df.empty else "0.000",
-                "Heuristics Net",
+                f"{table_df['dependency_score'].mean():.3f}" if not table_df.empty else "—",
+                "Displayed dependency edges",
             ),
         ]
         return DiscoveryResult(
@@ -659,6 +718,7 @@ def discover_process_model(
             table_df=table_df,
             kpis=kpis,
             direction="LR",
+            notice="Pairwise dependency view of the Heuristics Net. Short-loop rules can add edges.",
         )
 
     # ------------------------------------------------------------------
@@ -675,7 +735,7 @@ def discover_process_model(
             ("Cases Covered", f"{kept_cases:,}", f"{case_coverage:.1f}% of {total_cases:,}"),
             ("Places", f"{len(net.places):,}", f"Noise threshold: {noise_threshold:.2f}"),
             ("Visible Transitions", f"{vis_cnt:,}", f"Silent (τ): {tau_cnt:,}"),
-            ("Arcs", f"{len(net.arcs):,}", "Sound Petri Net"),
+            ("Arcs", f"{len(net.arcs):,}", "Inductive Miner Petri net"),
         ]
         return DiscoveryResult(
             algorithm=algorithm,
@@ -696,11 +756,13 @@ def discover_process_model(
         nodes = []
         edges = []
         table_rows = []
-        counter = [0]
+        next_leaf_x = 0.0
 
-        def walk(node: Any, parent_id: Optional[str], depth: int) -> str:
-            counter[0] += 1
-            nid = f"pt_{counter[0]}"
+        def walk(
+            node: Any, parent_id: Optional[str], depth: int, child_order: Optional[int]
+        ) -> GraphNode:
+            nonlocal next_leaf_x
+            nid = f"pt_{len(nodes) + 1}"
             if node.operator is not None:
                 op_str = str(node.operator)
                 kind = "operator"
@@ -716,15 +778,17 @@ def discover_process_model(
                 cnt = int(act_counts.get(lbl, 0))
                 detail = f"Activity: {lbl} | Events: {cnt:,}"
 
-            nodes.append(
-                GraphNode(
-                    id=nid,
-                    label=lbl,
-                    kind=kind,
-                    heat=0.5 if kind == "operator" else 0.3,
-                    detail=detail,
-                )
+            if child_order is not None:
+                detail = f"{detail} | Child {child_order}"
+            graph_node = GraphNode(
+                id=nid,
+                label=lbl,
+                kind=kind,
+                y=depth * 125.0,
+                heat=0.5 if kind == "operator" else 0.3,
+                detail=detail,
             )
+            nodes.append(graph_node)
             table_rows.append(
                 {
                     "node_id": nid,
@@ -732,6 +796,7 @@ def discover_process_model(
                     "kind": kind,
                     "label": lbl,
                     "parent": parent_id or "-",
+                    "child_order": child_order,
                 }
             )
             if parent_id is not None:
@@ -742,16 +807,23 @@ def discover_process_model(
                         label="",
                         weight=1.0,
                         heat=0.35,
-                        detail=f"{parent_id} → {nid}",
+                        detail=f"{parent_id} → {nid} | Child {child_order}",
                     )
                 )
-            for child in node.children:
-                walk(child, nid, depth + 1)
-            return nid
+            if node.children:
+                children = [
+                    walk(child, nid, depth + 1, ordinal)
+                    for ordinal, child in enumerate(node.children, start=1)
+                ]
+                graph_node.x = (children[0].x + children[-1].x) / 2.0
+            else:
+                graph_node.x = next_leaf_x
+                next_leaf_x += 245.0
+            return graph_node
 
-        walk(tree, None, 0)
-        compute_sugiyama_layout(nodes, edges, direction="TB")
+        walk(tree, None, 0, None)
         table_df = pd.DataFrame(table_rows)
+        table_df["child_order"] = table_df["child_order"].astype("Int64")
 
         op_cnt = sum(1 for n in nodes if n.kind == "operator")
         tau_cnt = sum(1 for n in nodes if n.kind == "tau")
