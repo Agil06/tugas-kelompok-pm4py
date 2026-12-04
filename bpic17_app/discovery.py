@@ -145,21 +145,27 @@ def compute_sugiyama_layout(
         ),
     )
 
-    def dfs(u: str) -> None:
-        visited.add(u)
-        in_stack.add(u)
-        for v in adj.get(u, []):
-            if v in in_stack:
-                continue  # back-edge skipped for layering
-            dag_adj[u].append(v)
-            dag_rev[v].append(u)
-            if v not in visited:
-                dfs(v)
-        in_stack.remove(u)
-
     for nid in start_order:
-        if nid not in visited:
-            dfs(nid)
+        if nid in visited:
+            continue
+        visited.add(nid)
+        in_stack.add(nid)
+        stack = [(nid, iter(adj[nid]))]
+        while stack:
+            source, children = stack[-1]
+            target = next(children, None)
+            if target is None:
+                in_stack.remove(source)
+                stack.pop()
+                continue
+            if target in in_stack:
+                continue  # back-edge skipped for layering
+            dag_adj[source].append(target)
+            dag_rev[target].append(source)
+            if target not in visited:
+                visited.add(target)
+                in_stack.add(target)
+                stack.append((target, iter(adj[target])))
 
     # 2. Longest-path layer assignment (Kahn topological order)
     dag_in = {n.id: 0 for n in nodes}
@@ -198,35 +204,26 @@ def compute_sugiyama_layout(
 
     # 3. Barycenter crossing minimization (4 sweeps)
     sorted_lvs = sorted(layers.keys())
-    pos_in_layer: Dict[str, float] = {}
+    pos_in_layer = {
+        nid: i for lv in sorted_lvs for i, nid in enumerate(layers[lv])
+    }
 
-    def refresh_positions() -> None:
-        for lv in sorted_lvs:
-            for i, nid in enumerate(layers[lv]):
-                pos_in_layer[nid] = float(i)
+    def order_layer(lv: int, neighbors: Dict[str, List[str]]) -> None:
+        def barycenter(nid: str) -> float:
+            connected = neighbors.get(nid)
+            if not connected:
+                return pos_in_layer[nid]
+            return sum(pos_in_layer[other] for other in connected) / len(connected)
 
-    refresh_positions()
+        layer_nodes = layers[lv]
+        layer_nodes.sort(key=barycenter)
+        pos_in_layer.update((nid, i) for i, nid in enumerate(layer_nodes))
+
     for _ in range(4):
         for lv in sorted_lvs[1:]:
-            layers[lv].sort(
-                key=lambda nid: (
-                    sum(pos_in_layer[p] for p in dag_rev[nid] if p in pos_in_layer)
-                    / max(len([p for p in dag_rev[nid] if p in pos_in_layer]), 1)
-                    if dag_rev[nid]
-                    else pos_in_layer[nid]
-                )
-            )
-            refresh_positions()
+            order_layer(lv, dag_rev)
         for lv in reversed(sorted_lvs[:-1]):
-            layers[lv].sort(
-                key=lambda nid: (
-                    sum(pos_in_layer[c] for c in dag_adj[nid] if c in pos_in_layer)
-                    / max(len([c for c in dag_adj[nid] if c in pos_in_layer]), 1)
-                    if dag_adj[nid]
-                    else pos_in_layer[nid]
-                )
-            )
-            refresh_positions()
+            order_layer(lv, dag_adj)
 
     # 4. Coordinate assignment
     if direction == "TB":
@@ -555,34 +552,29 @@ def discover_process_model(
 
         # Build footprint / causal relation table from directly-follows relation
         freq_dfg, _, _ = pm4py.discover_dfg(sub_df)
-        acts = sorted(act_counts.keys())
+        observed_pairs = sorted({
+            (min(a, b), max(a, b)) for (a, b), count in freq_dfg.items()
+            if a != b and count > 0
+        })
         rel_rows = []
         causal_cnt = 0
         parallel_cnt = 0
-        for i, a in enumerate(acts):
-            for b in acts[i + 1 :]:
-                ab = int(freq_dfg.get((a, b), 0))
-                ba = int(freq_dfg.get((b, a), 0))
-                if ab > 0 and ba == 0:
-                    rel = "→ (Causal A → B)"
-                    causal_cnt += 1
-                elif ba > 0 and ab == 0:
-                    rel = "← (Causal B → A)"
-                    causal_cnt += 1
-                elif ab > 0 and ba > 0:
-                    rel = "|| (Bidirectional)"
-                    parallel_cnt += 1
-                else:
-                    continue
-                rel_rows.append(
-                    {
-                        "activity_a": a,
-                        "activity_b": b,
-                        "count_a_to_b": ab,
-                        "count_b_to_a": ba,
-                        "alpha_relation": rel,
-                    }
-                )
+        for a, b in observed_pairs:
+            ab = int(freq_dfg.get((a, b), 0))
+            ba = int(freq_dfg.get((b, a), 0))
+            if ab > 0 and ba > 0:
+                rel = "|| (Bidirectional)"
+                parallel_cnt += 1
+            else:
+                rel = "→ (Causal A → B)" if ab > 0 else "← (Causal B → A)"
+                causal_cnt += 1
+            rel_rows.append({
+                "activity_a": a,
+                "activity_b": b,
+                "count_a_to_b": ab,
+                "count_b_to_a": ba,
+                "alpha_relation": rel,
+            })
         rel_df = pd.DataFrame(rel_rows)
         if not rel_df.empty:
             rel_df = rel_df.sort_values(
@@ -757,11 +749,11 @@ def discover_process_model(
         edges = []
         table_rows = []
         next_leaf_x = 0.0
+        graph_children: Dict[str, List[GraphNode]] = defaultdict(list)
+        pending = [(tree, None, 0, None)]
 
-        def walk(
-            node: Any, parent_id: Optional[str], depth: int, child_order: Optional[int]
-        ) -> GraphNode:
-            nonlocal next_leaf_x
+        while pending:
+            node, parent_id, depth, child_order = pending.pop()
             nid = f"pt_{len(nodes) + 1}"
             if node.operator is not None:
                 op_str = str(node.operator)
@@ -800,6 +792,7 @@ def discover_process_model(
                 }
             )
             if parent_id is not None:
+                graph_children[parent_id].append(graph_node)
                 edges.append(
                     GraphEdge(
                         source=parent_id,
@@ -811,17 +804,18 @@ def discover_process_model(
                     )
                 )
             if node.children:
-                children = [
-                    walk(child, nid, depth + 1, ordinal)
-                    for ordinal, child in enumerate(node.children, start=1)
-                ]
-                graph_node.x = (children[0].x + children[-1].x) / 2.0
+                # The stack visits children in their original left-to-right order.
+                pending.extend(
+                    (node.children[i], nid, depth + 1, i + 1)
+                    for i in range(len(node.children) - 1, -1, -1)
+                )
             else:
                 graph_node.x = next_leaf_x
                 next_leaf_x += 245.0
-            return graph_node
-
-        walk(tree, None, 0, None)
+        for graph_node in reversed(nodes):
+            children = graph_children.get(graph_node.id)
+            if children:
+                graph_node.x = (children[0].x + children[-1].x) / 2.0
         table_df = pd.DataFrame(table_rows)
         table_df["child_order"] = table_df["child_order"].astype("Int64")
 

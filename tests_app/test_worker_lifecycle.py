@@ -15,9 +15,14 @@ from PySide6.QtCore import QCoreApplication, QEvent
 from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QApplication, QMessageBox
 
-from bpic17_app.analyzer import run_full_analysis
+from bpic17_app.analyzer import (
+    filter_by_activity_rule,
+    filter_rework_and_resource,
+    get_case_trace,
+    run_full_analysis,
+)
 from bpic17_app.discovery import DiscoveryResult, GraphNode, discover_process_model
-from bpic17_app.gui import AnalysisWorker, DiscoveryWorker, MainWindow
+from bpic17_app.gui import AnalysisWorker, DiscoveryWorker, FilterWorker, MainWindow
 
 
 def model(name):
@@ -62,7 +67,7 @@ class TestWorkerLifecycle(unittest.TestCase):
         QCoreApplication.sendPostedEvents(None, QEvent.DeferredDelete)
 
     def jobs_idle(self):
-        return self.window.worker is None and self.window.discovery_worker is None
+        return self.window._workers_idle()
 
     def until(self, predicate):
         deadline = time.monotonic() + 4
@@ -85,6 +90,7 @@ class TestWorkerLifecycle(unittest.TestCase):
         QCoreApplication.sendPostedEvents(None, QEvent.DeferredDelete)
         self.assertEqual(self.window.findChildren(AnalysisWorker), [])
         self.assertEqual(self.window.findChildren(DiscoveryWorker), [])
+        self.assertEqual(self.window.findChildren(FilterWorker), [])
 
     def test_fixture_import_and_initial_discovery_use_real_workers(self):
         path = Path(__file__).with_name("synthetic_edge_cases.xes")
@@ -312,3 +318,143 @@ class TestWorkerLifecycle(unittest.TestCase):
         self.assertNotEqual(self.window._applied_discovery.request_id, applied.request_id)
         self.assertNotIn("Discovery failed", self.window.disc_status_lbl.text())
         self.assert_workers_released()
+
+    def test_filter_worker_coalesces_requests_and_applies_only_latest(self):
+        started = threading.Event()
+        release = self.gate()
+        calls = []
+        gui_thread = threading.get_ident()
+
+        def compute(df, stats, activity, mode, lifecycle):
+            calls.append((activity, threading.get_ident()))
+            if len(calls) == 1:
+                started.set()
+                if not release.wait(4):
+                    raise TimeoutError("Filter did not receive release signal")
+            return filter_by_activity_rule(df, stats, activity, mode, lifecycle)
+
+        self.dataset_a()
+        combo = self.window.out_activity_combo
+        with patch("bpic17_app.gui.filter_by_activity_rule", side_effect=compute):
+            combo.setCurrentText("A_Create Application")
+            self.window.apply_outcome_filter()
+            self.until(started.is_set)
+            self.assertEqual(self.window.current_outcome_result["activity"], "O_Accepted")
+            for activity in ("W_Call after offers", "O_Cancelled"):
+                combo.setCurrentText(activity)
+                self.window.apply_outcome_filter()
+            release.set()
+            self.until(self.jobs_idle)
+        self.assertEqual([activity for activity, _ in calls], ["A_Create Application", "O_Cancelled"])
+        self.assertTrue(all(thread != gui_thread for _, thread in calls))
+        self.assertEqual(self.window.current_outcome_result["activity"], "O_Cancelled")
+        self.assert_workers_released()
+
+    def test_old_filter_result_cannot_replace_new_dataset(self):
+        started = threading.Event()
+        release = self.gate()
+
+        def compute(df, stats, *parameters):
+            started.set()
+            if not release.wait(4):
+                raise TimeoutError("Filter did not receive release signal")
+            return filter_by_activity_rule(df, stats, *parameters)
+
+        self.dataset_a()
+        with (
+            patch("bpic17_app.gui.filter_by_activity_rule", side_effect=compute),
+            patch("bpic17_app.gui.run_full_analysis", return_value=self.datasets["B.xes"]),
+        ):
+            self.window.out_activity_combo.setCurrentText("O_Cancelled")
+            self.window.apply_outcome_filter()
+            self.until(started.is_set)
+            self.window.start_analysis("B.xes")
+            self.until(lambda: self.window.bundle.file_name == "B.xes")
+            release.set()
+            self.until(self.jobs_idle)
+        self.assertIs(self.window.current_outcome_result, self.datasets["B.xes"].ex_11_7["accepted_filter"])
+        self.assert_workers_released()
+
+    def test_filter_failure_restores_action_and_allows_retry(self):
+        self.dataset_a()
+        self.window.rw_min_spin.setValue(3)
+        with patch("bpic17_app.gui.filter_rework_and_resource", side_effect=RuntimeError("filter failed")):
+            self.window.apply_rework_filter()
+            self.until(self.jobs_idle)
+        self.critical.assert_called_once()
+        self.assertIn("filter failed", self.critical.call_args.args)
+        self.assertEqual(self.window.rw_apply_btn.text(), "Apply Filter")
+        self.assertTrue(self.window.rw_apply_btn.isEnabled())
+        self.window.apply_rework_filter()
+        self.until(self.jobs_idle)
+        expected = filter_rework_and_resource(
+            self.window.bundle.df, self.window.bundle.case_stats,
+            self.window.rw_activity_combo.currentText(), "complete", 3,
+        )
+        self.assertEqual(len(self.window.rw_cases_table.model.dataframe()), expected["case_count"])
+        self.assert_workers_released()
+
+    def test_close_waits_for_active_filter(self):
+        started = threading.Event()
+        release = self.gate()
+
+        def compute(df, stats, *parameters):
+            started.set()
+            if not release.wait(4):
+                raise TimeoutError("Filter did not receive release signal")
+            return filter_by_activity_rule(df, stats, *parameters)
+
+        self.window.show()
+        self.dataset_a()
+        with patch("bpic17_app.gui.filter_by_activity_rule", side_effect=compute):
+            self.window.out_activity_combo.setCurrentText("O_Cancelled")
+            self.window.apply_outcome_filter()
+            self.until(started.is_set)
+            self.assertFalse(self.window.close())
+            self.assertTrue(self.window.filter_worker.isInterruptionRequested())
+            self.assertTrue(self.window.isVisible())
+            release.set()
+            self.until(self.jobs_idle)
+        self.assertFalse(self.window.isVisible())
+        self.assertEqual(self.window.current_outcome_result["activity"], "O_Accepted")
+        self.assert_workers_released()
+
+    def test_other_outcome_presets_are_reused_with_matching_settings(self):
+        self.dataset_a()
+        presets = self.window.bundle.ex_11_7["outcome_filters"]
+        with patch("bpic17_app.gui.filter_by_activity_rule") as compute:
+            self.window.out_activity_combo.setCurrentText("O_Refused")
+            self.window.apply_outcome_filter()
+            self.assertIs(self.window.current_outcome_result, presets[1])
+            self.window.out_activity_combo.setCurrentText("O_Cancelled")
+            self.window.out_mode_combo.setCurrentIndex(
+                self.window.out_mode_combo.findData("ends_with")
+            )
+            self.window.apply_outcome_filter()
+            self.assertIs(self.window.current_outcome_result, presets[2])
+            compute.assert_not_called()
+
+    def test_case_index_and_highlights_are_scoped_to_displayed_dataset(self):
+        self.dataset_a()
+        a = self.datasets["A.xes"]
+        case_id = a.case_stats.iloc[0]["case_id"]
+        with patch("bpic17_app.gui.get_case_trace", wraps=get_case_trace) as trace_lookup:
+            self.window.open_case_in_explorer(case_id)
+            self.window.explorer_highlight_combo.setCurrentText("O_Accepted")
+            trace_lookup.assert_not_called()
+            pd.testing.assert_frame_equal(
+                self.window.explorer_trace_table.model.dataframe(), get_case_trace(a.df, case_id),
+            )
+
+            b = self.datasets["B.xes"]
+            df = b.df.copy()
+            column = df.columns.get_loc("concept:name")
+            df.iloc[b.case_offsets[case_id].start, column] = "New dataset marker"
+            self.window.populate_from_bundle(replace(b, df=df))
+            self.window.open_case_in_explorer(case_id)
+            trace_lookup.assert_called_once()
+            self.assertIs(trace_lookup.call_args.kwargs["case_index"], b.case_offsets)
+            self.assertEqual(
+                self.window.explorer_trace_table.model.dataframe().iloc[0]["activity"],
+                "New dataset marker",
+            )

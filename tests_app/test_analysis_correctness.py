@@ -19,7 +19,13 @@ from bpic17_app.analyzer import (
     load_and_validate_xes,
     prepare_dataframe,
 )
-from bpic17_app.discovery import discover_process_model, prepare_discovery_log
+from bpic17_app.discovery import (
+    GraphEdge,
+    GraphNode,
+    compute_sugiyama_layout,
+    discover_process_model,
+    prepare_discovery_log,
+)
 
 
 CASE = "case:concept:name"
@@ -38,6 +44,54 @@ def trace(activities):
 
 
 class TestAnalysisCorrectness(unittest.TestCase):
+    def test_grouped_rework_preserves_case_and_event_order(self):
+        df = prepare_dataframe(pd.DataFrame({
+            CASE: ["b", "b", "b", "a", "a", "c"],
+            ACTIVITY: ["A"] * 6,
+            TIME: pd.date_range("2024-01-01", periods=6, freq="h", tz="UTC"),
+            RESOURCE: [" Z ", "X", "Y", "Q", None, "S"],
+            LIFECYCLE: ["start", "complete", "complete", "complete", "complete", "complete"],
+        }))
+        result = filter_rework_and_resource(df, compute_case_stats(df), "A")
+        cases = result["cases_table"]
+        self.assertEqual(cases["case_id"].tolist(), ["a", "b"])
+        self.assertEqual(cases["all_lifecycle_events"].tolist(), [2, 3])
+        self.assertEqual(cases["matching_occurrences"].tolist(), [2, 2])
+        self.assertEqual(cases["resources_involved"].tolist(), ["Q, MISSING", "X, Y"])
+        self.assertEqual(
+            cases.iloc[0]["timestamps"],
+            "2024-01-01 03:00:00+00:00 | 2024-01-01 04:00:00+00:00",
+        )
+        assert_frame_equal(result["evidence_events"], df.iloc[[1, 2, 3, 4]])
+
+    def test_outcome_membership_uses_only_eligible_event_ids(self):
+        df = prepare_dataframe(pd.DataFrame({
+            CASE: ["case-2", "case-2", "case-1", "case-1"],
+            ACTIVITY: ["A", "B", "A", "A"],
+            TIME: pd.date_range("2024-01-01", periods=4, freq="h", tz="UTC"),
+            LIFECYCLE: ["start", "complete", "start", "complete"],
+        }))
+        stats = compute_case_stats(df)
+        with patch("bpic17_app.analyzer.pm4py.filter_event_attribute_values") as old_filter:
+            all_cases = filter_by_activity_rule(df, stats, "A")
+            eligible = filter_by_activity_rule(df, stats, "A", lifecycle="complete")
+            absent = filter_by_activity_rule(df, stats, "A", "not_contains", "complete")
+        old_filter.assert_not_called()
+        self.assertEqual(all_cases["cases_table"]["case_id"].tolist(), ["case-2", "case-1"])
+        self.assertEqual(eligible["cases_table"]["case_id"].tolist(), ["case-1"])
+        self.assertEqual(absent["cases_table"]["case_id"].tolist(), ["case-2"])
+
+    def test_sequence_with_identical_activities_preserves_witness_rules(self):
+        df = trace(["A", "X", "A", "A"])
+        df[LIFECYCLE] = ["complete", "start", "complete", "complete"]
+        stats = compute_case_stats(df)
+        direct = filter_sequence_relation(df, stats, "A", "A", "directly_follows", "complete")
+        eventual = filter_sequence_relation(df, stats, "A", "A", "eventually_follows", "complete")
+        pair = direct["witness_table"].iloc[0]
+        self.assertEqual((pair["first_step"], pair["second_step"], pair["events_between"]), (1, 3, 1))
+        self.assertEqual((pair["first_activity_count"], pair["second_activity_count"]), (3, 3))
+        self.assertEqual(eventual["witness_table"].iloc[0]["second_step"], 4)
+
     def test_import_excludes_invalid_cases_and_reports_counts(self):
         raw = pd.DataFrame({
             CASE: ["good", "bad-time", "bad-time", "bad-activity", "bad-activity", None, " "],
@@ -244,3 +298,39 @@ class TestAnalysisCorrectness(unittest.TestCase):
         self.assertEqual(loop_children["label"].tolist(), ["body", "redo"])
         self.assertLess(node_map[loop_children.iloc[0]["node_id"]].x,
                         node_map[loop_children.iloc[1]["node_id"]].x)
+
+    def test_layout_handles_deep_chain_with_back_edge(self):
+        nodes = [GraphNode(str(i), str(i), "activity") for i in range(1_100)]
+        nodes[0].kind = "start"
+        edges = [GraphEdge(a.id, b.id) for a, b in zip(nodes, nodes[1:])]
+        edges.append(GraphEdge(nodes[-1].id, nodes[0].id))
+        compute_sugiyama_layout(nodes, edges)
+        self.assertEqual([node.x for node in nodes], [i * 250.0 for i in range(len(nodes))])
+        self.assertTrue(all(node.y == 0.0 for node in nodes))
+
+    def test_process_tree_layout_handles_deep_ordered_tree(self):
+        tree = ProcessTree(label="first")
+        for _ in range(1_100):
+            parent = ProcessTree(operator=Operator.SEQUENCE)
+            tree.parent = parent
+            parent.children = [tree, ProcessTree(label="second", parent=parent)]
+            tree = parent
+        with patch("bpic17_app.discovery.pm4py.discover_process_tree_inductive", return_value=tree):
+            result = discover_process_model(trace(["A", "B"]), "inductive_tree", "All", 0)
+        self.assertEqual(result.table_df["depth"].max(), 1_100)
+        leaves = [node for node in result.nodes if node.kind == "activity"]
+        self.assertEqual(leaves[0].label, "first")
+        self.assertEqual([node.x for node in leaves], [i * 245.0 for i in range(len(leaves))])
+        self.assertEqual(result.table_df.iloc[-1]["child_order"], 2)
+
+    def test_alpha_table_reports_only_observed_nonself_pairs(self):
+        dfg = {("A", "B"): 3, ("B", "A"): 1, ("C", "A"): 2, ("D", "D"): 5}
+        df = trace(["D", "B", "A", "C"])
+        with patch("bpic17_app.discovery.pm4py.discover_dfg", return_value=(dfg, {}, {})):
+            result = discover_process_model(df, "alpha", "All", 0)
+        self.assertEqual(result.table_df.to_dict("records"), [
+            {"activity_a": "A", "activity_b": "B", "count_a_to_b": 3, "count_b_to_a": 1,
+             "alpha_relation": "|| (Bidirectional)"},
+            {"activity_a": "A", "activity_b": "C", "count_a_to_b": 0, "count_b_to_a": 2,
+             "alpha_relation": "← (Causal B → A)"},
+        ])

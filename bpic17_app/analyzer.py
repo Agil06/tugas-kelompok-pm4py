@@ -7,7 +7,7 @@ import os
 import platform
 from dataclasses import dataclass
 from numbers import Number
-from typing import Any, Callable, Dict, List, Optional, Tuple
+from typing import Any, Callable, Dict, List, Mapping, Optional, Tuple
 
 import numpy as np
 import pandas as pd
@@ -33,6 +33,7 @@ class AnalysisBundle:
     ex_11_18: Dict[str, Any]
     ex_11_22: Dict[str, Any]
     fast_slow: Dict[str, Any]
+    case_offsets: Optional[Dict[str, slice]] = None
 
 
 def get_environment_info() -> Dict[str, str]:
@@ -333,20 +334,18 @@ def filter_by_activity_rule(
             case_stats["start_activity"] == activity
         ].reset_index(drop=True)
     elif mode in ("starts_with", "ends_with"):
-        grouped = df.groupby("case:concept:name", sort=False)
+        grouped = df[["case:concept:name", "concept:name"]].groupby(
+            "case:concept:name", sort=False
+        )
         endpoint = grouped.head(1) if mode == "starts_with" else grouped.tail(1)
         selected = endpoint.loc[lc_mask.loc[endpoint.index]]
         ids = selected.loc[selected["concept:name"].eq(activity), "case:concept:name"].unique()
         matched_cases = case_stats[case_stats["case_id"].isin(ids)].reset_index(drop=True)
     else:
-        if mode == "contains" and lc_mask is None:
-            sub = pm4py.filter_event_attribute_values(
-                df, "concept:name", [activity], level="case", retain=True
-            )
-            ids = sub["case:concept:name"].unique()
-        else:
-            sub = df if lc_mask is None else df[lc_mask]
-            ids = sub.loc[sub["concept:name"].eq(activity), "case:concept:name"].unique()
+        eligible = df["concept:name"].eq(activity)
+        if lc_mask is not None:
+            eligible &= lc_mask
+        ids = df.loc[eligible, "case:concept:name"].unique()
         matches = case_stats["case_id"].isin(ids)
         if mode == "not_contains":
             matches = ~matches
@@ -395,7 +394,7 @@ def filter_rework_and_resource(
 
     act_norm = df["concept:name"].astype(str).str.strip().str.lower()
     target_norm = activity.strip().lower()
-    act_df = df[act_norm == target_norm].copy()
+    act_df = df[act_norm == target_norm]
 
     lc_mask, lifecycle_notice = lifecycle_mask(act_df, lifecycle)
     if lc_mask is not None:
@@ -408,29 +407,35 @@ def filter_rework_and_resource(
     has_resource = "org:resource" in filtered_events.columns
     exclusion_applied = same_resource and has_resource and exclude_empty_resource
 
-    all_lc_counts = act_df.groupby("case:concept:name").size()
-
     if not same_resource:
-        counts = filtered_events.groupby("case:concept:name").size()
-        qualifying_ids = counts[counts >= min_count].index.astype(str).tolist()
+        groups = filtered_events.groupby("case:concept:name", sort=True)
+        counts = groups.size()
+        qualifying_ids = counts[counts >= min_count].index
+        all_lc_counts = (
+            counts if filtered_events is act_df else act_df.groupby("case:concept:name").size()
+        )
+        positions = groups.indices
+        columns = ["time:timestamp", "org:resource"] if has_resource else ["time:timestamp"]
+        details = filtered_events[columns]
 
         rows = []
         for cid in qualifying_ids:
-            c_ev = filtered_events[filtered_events["case:concept:name"] == cid]
+            c_ev = details.iloc[positions[cid]]
+            case_id = str(cid)
             res_list = (
                 c_ev["org:resource"].astype("string").fillna("MISSING").tolist()
-                if "org:resource" in c_ev.columns
+                if has_resource
                 else []
             )
             ts_list = [ts.isoformat(sep=" ") for ts in c_ev["time:timestamp"]]
             rows.append(
                 {
-                    "case_id": cid,
+                    "case_id": case_id,
                     "matching_occurrences": int(len(c_ev)),
                     "all_lifecycle_events": int(all_lc_counts.get(cid, len(c_ev))),
                     "resources_involved": ", ".join(res_list),
                     "timestamps": " | ".join(ts_list),
-                    "duration_days": round(float(duration_map.get(cid, 0.0)), 2),
+                    "duration_days": round(float(duration_map.get(case_id, 0.0)), 2),
                 }
             )
         cases_df = pd.DataFrame(
@@ -445,7 +450,7 @@ def filter_rework_and_resource(
             ],
         )
         evidence_df = filtered_events[
-            filtered_events["case:concept:name"].isin(set(qualifying_ids))
+            filtered_events["case:concept:name"].isin(qualifying_ids)
         ].copy()
         unique_cases = int(len(cases_df))
     else:
@@ -455,7 +460,9 @@ def filter_rework_and_resource(
 
         if has_resource:
             res_series = _normalized_resources(filtered_events["org:resource"])
-            work_df = filtered_events.assign(**{"@@clean_resource": res_series})
+            work_df = filtered_events[["case:concept:name", "time:timestamp"]].assign(
+                **{"@@clean_resource": res_series}
+            )
             if exclusion_applied:
                 valid_mask = ~act_res_res_invalid(res_series)
                 work_df = work_df[valid_mask]
@@ -548,114 +555,66 @@ def filter_sequence_relation(
     if relation not in ("eventually_follows", "directly_follows"):
         raise ValueError(f"Unsupported sequence relation: {relation}")
     total_cases = int(len(case_stats))
-    duration_map = dict(zip(case_stats["case_id"], case_stats["duration_days"]))
-    end_act_map = dict(zip(case_stats["case_id"], case_stats["end_activity"]))
-
+    case_column, activity_column, timestamp_column = REQUIRED_COLUMNS
     lc_mask, lifecycle_notice = lifecycle_mask(df, lifecycle)
-    if lc_mask is not None:
-        work_df = df[lc_mask]
-    elif lifecycle_notice:
-        work_df = df.iloc[:0]
-    else:
-        work_df = df
-
-    cases_with_first = set(
-        work_df.loc[
-            work_df["concept:name"] == first_activity, "case:concept:name"
-        ].unique()
-    )
-    cases_with_second = set(
-        work_df.loc[
-            work_df["concept:name"] == second_activity, "case:concept:name"
-        ].unique()
-    )
-    candidate_ids = cases_with_first.intersection(cases_with_second)
-
     witness_rows = []
-    if candidate_ids:
-        sub = work_df[work_df["case:concept:name"].isin(candidate_ids)].copy()
+    if not lifecycle_notice:
+        first = df[activity_column].eq(first_activity)
+        second = df[activity_column].eq(second_activity)
         if lc_mask is not None:
-            full_positions = df.groupby("case:concept:name", sort=False).cumcount()
-            sub["@@pos_in_case"] = full_positions.loc[sub.index]
-        else:
-            sub["@@pos_in_case"] = sub.groupby("case:concept:name", sort=False).cumcount()
-        first_rows = sub[sub["concept:name"] == first_activity]
-        second_rows = sub[sub["concept:name"] == second_activity]
-        first_counts = first_rows.groupby("case:concept:name", sort=False).size()
-        second_counts = second_rows.groupby("case:concept:name", sort=False).size()
+            first &= lc_mask
+            second &= lc_mask
+        first_counts = df.loc[first, case_column].value_counts(sort=False)
+        second_counts = df.loc[second, case_column].value_counts(sort=False)
+        candidate_ids = first_counts.index.intersection(second_counts.index)
 
-        if relation == "eventually_follows":
-            earliest_first = first_rows.groupby("case:concept:name", sort=False).first()
-            latest_second = second_rows.groupby("case:concept:name", sort=False).last()
+        if len(candidate_ids):
+            candidates = df[case_column].isin(candidate_ids)
+            projected = df.loc[candidates, list(REQUIRED_COLUMNS)]
+            projected["step"] = projected.groupby(case_column, sort=False).cumcount() + 1
+            if lc_mask is not None:
+                projected = projected.loc[lc_mask.loc[candidates].to_numpy(dtype=bool)]
+            projected = projected.reset_index(drop=True)
 
-            joined = pd.merge(
-                earliest_first[["@@pos_in_case", "time:timestamp"]],
-                latest_second[["@@pos_in_case", "time:timestamp"]],
-                left_index=True,
-                right_index=True,
-                suffixes=("_first", "_second"),
-                how="inner",
-            )
-            matched = joined[
-                joined["@@pos_in_case_first"] < joined["@@pos_in_case_second"]
-            ]
+            witness_fields = [case_column, "step", timestamp_column]
+            is_first = projected[activity_column].eq(first_activity)
+            if relation == "eventually_follows":
+                is_second = projected[activity_column].eq(second_activity)
+                first_events = projected.loc[is_first, witness_fields].drop_duplicates(case_column)
+                last_events = projected.loc[is_second, witness_fields].drop_duplicates(
+                    case_column, keep="last"
+                )
+                pairs = first_events.merge(
+                    last_events, on=case_column, suffixes=("_first", "_second")
+                )
+                pairs = pairs[pairs["step_first"] < pairs["step_second"]]
+            else:
+                following = projected.groupby(case_column, sort=False)[
+                    [activity_column, "step", timestamp_column]
+                ].shift(-1)
+                matches = is_first & following[activity_column].eq(second_activity)
+                pairs = projected.loc[matches, witness_fields].assign(
+                    step_second=following.loc[matches, "step"],
+                    time_second=following.loc[matches, timestamp_column],
+                ).drop_duplicates(case_column)
 
-            for cid, row in matched.iterrows():
-                cid_str = str(cid)
-                pos_i = int(row["@@pos_in_case_first"])
-                pos_j = int(row["@@pos_in_case_second"])
-                ts_i = row["time:timestamp_first"]
-                ts_j = row["time:timestamp_second"]
-                witness_rows.append(
-                    {
-                        "case_id": cid_str,
-                        "first_step": pos_i + 1,
-                        "first_timestamp": ts_i.isoformat(sep=" "),
-                        "second_step": pos_j + 1,
-                        "second_timestamp": ts_j.isoformat(sep=" "),
-                        "events_between": int(pos_j - pos_i - 1),
+            if not pairs.empty:
+                duration_map = dict(zip(case_stats["case_id"], case_stats["duration_days"]))
+                end_act_map = dict(zip(case_stats["case_id"], case_stats["end_activity"]))
+                for cid, step_a, time_a, step_b, time_b in pairs.itertuples(index=False, name=None):
+                    case_id = str(cid)
+                    witness_rows.append({
+                        "case_id": case_id,
+                        "first_step": int(step_a),
+                        "first_timestamp": time_a.isoformat(sep=" "),
+                        "second_step": int(step_b),
+                        "second_timestamp": time_b.isoformat(sep=" "),
+                        "events_between": int(step_b - step_a - 1),
                         "first_activity_count": int(first_counts[cid]),
                         "second_activity_count": int(second_counts[cid]),
-                        "end_activity": str(end_act_map.get(cid_str, "")),
-                        "duration_days": round(
-                            float(duration_map.get(cid_str, 0.0)), 2
-                        ),
-                    }
-                )
-        else:
-            grouped = sub.groupby("case:concept:name", sort=False)
-            sub["@@next_act"] = grouped["concept:name"].shift(-1)
-            sub["@@next_ts"] = grouped["time:timestamp"].shift(-1)
-            sub["@@next_pos"] = grouped["@@pos_in_case"].shift(-1)
-            df_matches = sub[
-                (sub["concept:name"] == first_activity)
-                & (sub["@@next_act"] == second_activity)
-            ]
-            first_match_per_case = df_matches.groupby(
-                "case:concept:name", sort=False
-            ).first()
-            for cid, row in first_match_per_case.iterrows():
-                cid_str = str(cid)
-                pos_i = int(row["@@pos_in_case"])
-                pos_j = int(row["@@next_pos"])
-                ts_i = row["time:timestamp"]
-                ts_j = row["@@next_ts"]
-                witness_rows.append(
-                    {
-                        "case_id": cid_str,
-                        "first_step": pos_i + 1,
-                        "first_timestamp": ts_i.isoformat(sep=" "),
-                        "second_step": pos_j + 1,
-                        "second_timestamp": ts_j.isoformat(sep=" "),
-                        "events_between": pos_j - pos_i - 1,
-                        "first_activity_count": int(first_counts[cid]),
-                        "second_activity_count": int(second_counts[cid]),
-                        "end_activity": str(end_act_map.get(cid_str, "")),
-                        "duration_days": round(
-                            float(duration_map.get(cid_str, 0.0)), 2
-                        ),
-                    }
-                )
+                        "end_activity": str(end_act_map.get(case_id, "")),
+                        "duration_days": round(float(duration_map.get(case_id, 0.0)), 2),
+                    })
 
     witness_df = pd.DataFrame(
         witness_rows,
@@ -774,6 +733,7 @@ def analyze_11_7(df: pd.DataFrame, case_stats: pd.DataFrame) -> Dict[str, Any]:
         "overlap_accepted_and_refused": both_accept_refuse_count,
         "summary_table": summary_df,
         "accepted_filter": res_c,
+        "outcome_filters": (res_c, res_d, res_e),
         "cases_11_7_c": res_c["cases_table"],
         "cases_11_7_d": res_d["cases_table"],
         "cases_11_7_e": res_e["cases_table"],
@@ -959,9 +919,17 @@ def analyze_fast_slow(
     }
 
 
-def get_case_trace(df: pd.DataFrame, case_id: str) -> pd.DataFrame:
+def get_case_trace(
+    df: pd.DataFrame,
+    case_id: str,
+    *,
+    case_index: Optional[Mapping[str, slice | np.ndarray]] = None,
+) -> pd.DataFrame:
     """Extract ordered event timeline for a single case ID."""
-    sub = df[df["case:concept:name"] == str(case_id)].copy()
+    if case_index is None:
+        sub = df[df["case:concept:name"] == str(case_id)]
+    else:
+        sub = df.iloc[case_index.get(str(case_id), slice(0, 0))]
     if sub.empty:
         return pd.DataFrame(
             columns=["step", "timestamp", "activity", "lifecycle", "resource"]
@@ -1002,6 +970,13 @@ def run_full_analysis(
 
     report("Computing per-case durations and log overview metrics...", 45)
     case_stats = compute_case_stats(df)
+    case_offsets = {}
+    start = 0
+    # Normalization makes each case contiguous in the same order as case_stats.
+    for case_id, event_count in zip(case_stats["case_id"], case_stats["event_count"]):
+        stop = start + event_count
+        case_offsets[case_id] = slice(start, stop)
+        start = stop
     overview = compute_overview(df, case_stats)
 
     report("Initializing outcome, rework, sequence, and duration views...", 80)
@@ -1023,6 +998,7 @@ def run_full_analysis(
         ex_11_18=ex_11_18,
         ex_11_22=ex_11_22,
         fast_slow=fast_slow,
+        case_offsets=case_offsets,
     )
 
 

@@ -312,20 +312,35 @@ class TestBPIC17AnalyzerEdgeCases(unittest.TestCase):
 
             # Verify PySide6 MainWindow populates all tabs cleanly in offscreen mode
             os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+            from PySide6.QtTest import QTest
             from PySide6.QtWidgets import QApplication
             from bpic17_app.gui import MainWindow
 
             app = QApplication.instance() or QApplication([])
             win = MainWindow()
-            win.populate_from_bundle(bundle)
-            self.assertEqual(win.tabs.count(), 7)
-            win.apply_outcome_filter()
-            win.pin_current_outcome_filter()
-            win.apply_rework_filter()
-            win.swap_sequence_activities()
-            win.open_case_in_explorer("FAST_1")
-            self.assertEqual(win.tabs.currentIndex(), 5)
-            app.processEvents()
+            def wait_for_workers():
+                for _ in range(800):
+                    if win._workers_idle():
+                        return
+                    QTest.qWait(5)
+                self.fail("Timed out waiting for filter workers")
+
+            try:
+                win.populate_from_bundle(bundle)
+                self.assertEqual(win.tabs.count(), 7)
+                win.apply_outcome_filter()
+                wait_for_workers()
+                self.assertIsNotNone(win.current_outcome_result)
+                win.pin_current_outcome_filter()
+                win.apply_rework_filter()
+                win.swap_sequence_activities()
+                win.open_case_in_explorer("FAST_1")
+                self.assertEqual(win.tabs.currentIndex(), 5)
+                wait_for_workers()
+                app.processEvents()
+            finally:
+                win.close()
+                wait_for_workers()
 
             # Verify parameterized filter functions directly
             r_starts = filter_by_activity_rule(

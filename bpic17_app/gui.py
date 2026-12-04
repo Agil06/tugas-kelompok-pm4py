@@ -6,7 +6,7 @@ import os
 import sys
 from dataclasses import dataclass
 from html import escape
-from typing import Any, Dict, List, NamedTuple, Optional, Set
+from typing import Any, Callable, Dict, List, Mapping, NamedTuple, Optional, Set
 
 import matplotlib
 matplotlib.use("QtAgg")
@@ -218,6 +218,17 @@ class PandasTableModel(QAbstractTableModel):
     def dataframe(self) -> pd.DataFrame:
         return self._df
 
+    def set_highlight_activities(self, activities: Set[str]) -> None:
+        if activities == self._highlight:
+            return
+        self._highlight = activities
+        if self.rowCount() and self.columnCount():
+            self.dataChanged.emit(
+                self.index(0, 0),
+                self.index(self.rowCount() - 1, self.columnCount() - 1),
+                [Qt.BackgroundRole],
+            )
+
     def rowCount(self, parent: QModelIndex = QModelIndex()) -> int:
         return 0 if parent.isValid() else len(self._df)
 
@@ -228,7 +239,8 @@ class PandasTableModel(QAbstractTableModel):
         if not index.isValid():
             return None
         row, col = index.row(), index.column()
-        val = self._df.iat[row, col]
+        if role in (Qt.DisplayRole, Qt.EditRole):
+            val = self._df.iat[row, col]
 
         if role == Qt.DisplayRole:
             if pd.isna(val):
@@ -250,7 +262,7 @@ class PandasTableModel(QAbstractTableModel):
 
         if role == Qt.BackgroundRole and self._highlight:
             if "activity" in self._df.columns:
-                act_val = str(self._df.iloc[row]["activity"])
+                act_val = str(self._df.iat[row, self._df.columns.get_loc("activity")])
                 if act_val in self._highlight:
                     if act_val == "O_Accepted":
                         return QColor("#064e3b")
@@ -352,6 +364,40 @@ class DiscoveryWorker(QThread):
             self.error = str(exc)
         finally:
             self._df = None
+
+
+@dataclass(frozen=True)
+class FilterRequest:
+    dataset_generation: int
+    tab: str
+    parameters: tuple[Any, ...]
+    compute: Callable[..., Dict[str, Any]]
+
+
+class FilterWorker(QThread):
+    """Compute one filter against the active dataset snapshot."""
+
+    def __init__(
+        self, bundle: AnalysisBundle, request: FilterRequest, parent: QWidget
+    ) -> None:
+        super().__init__(parent)
+        self.request = request
+        self.frames: Optional[tuple[pd.DataFrame, pd.DataFrame]] = (bundle.df, bundle.case_stats)
+        self.result: Optional[Dict[str, Any]] = None
+        self.error: Optional[str] = None
+
+    def run(self) -> None:
+        try:
+            if self.isInterruptionRequested():
+                return
+            assert self.frames is not None
+            result = self.request.compute(*self.frames, *self.request.parameters)
+            if not self.isInterruptionRequested():
+                self.result = result
+        except Exception as exc:
+            self.error = str(exc)
+        finally:
+            self.frames = None
 
 
 class KpiCard(QFrame):
@@ -541,6 +587,9 @@ class MainWindow(QMainWindow):
         self.bundle: Optional[AnalysisBundle] = None
         self.worker: Optional[AnalysisWorker] = None
         self.discovery_worker: Optional[DiscoveryWorker] = None
+        self.filter_worker: Optional[FilterWorker] = None
+        self._filter_requests: Dict[str, FilterRequest] = {}
+        self._pending_filters: Dict[str, FilterRequest] = {}
         self._closing = False
         self._dataset_generation = 0
         self._discovery_request_id = 0
@@ -548,6 +597,9 @@ class MainWindow(QMainWindow):
         self._applied_discovery: Optional[DiscoveryRequest] = None
         self._initial_discovery_pending = False
         self._duration_pending = False
+        self._case_index: Mapping[str, slice | np.ndarray] = {}
+        self._case_details = pd.DataFrame()
+        self._displayed_case_id: Optional[str] = None
         self.pinned_outcome_rows: List[Dict[str, Any]] = []
         self.current_outcome_result: Optional[Dict[str, Any]] = None
 
@@ -639,6 +691,23 @@ class MainWindow(QMainWindow):
         self._build_tab_case_explorer()
         self._build_tab_discovery()
         self.tabs.currentChanged.connect(self._populate_visible_tab)
+        self._filter_buttons = {
+            "outcome": (self.out_apply_btn, self.out_apply_btn.text()),
+            "rework": (self.rw_apply_btn, self.rw_apply_btn.text()),
+            "sequence": (self.seq_apply_btn, self.seq_apply_btn.text()),
+        }
+        for tab, controls in (
+            ("outcome", (self.out_activity_combo, self.out_mode_combo, self.out_lifecycle_combo)),
+            ("rework", (self.rw_activity_combo, self.rw_lifecycle_combo, self.rw_scope_combo)),
+            ("sequence", (self.seq_first_combo, self.seq_second_combo, self.seq_rel_combo,
+                          self.seq_lifecycle_combo)),
+        ):
+            for combo in controls:
+                combo.currentIndexChanged.connect(
+                    lambda _value, name=tab: self._invalidate_filter(name)
+                )
+        self.rw_min_spin.valueChanged.connect(lambda _value: self._invalidate_filter("rework"))
+        self.rw_exclude_empty_chk.toggled.connect(lambda _value: self._invalidate_filter("rework"))
 
     # ------------------------------------------------------------------
     # Tab 1: Log Overview
@@ -1236,6 +1305,7 @@ class MainWindow(QMainWindow):
             self._update_job_actions()
             self._populate_visible_tab()
             self._start_pending_discovery()
+            self._start_pending_filter()
             QMessageBox.critical(self, "XES Import Error", error)
         elif bundle is not None:
             self.populate_from_bundle(bundle)
@@ -1257,15 +1327,23 @@ class MainWindow(QMainWindow):
         self.disc_run_btn.setEnabled(
             has_dataset and self._pending_discovery is None and not current_discovery_running
         )
+        for tab, (button, label) in self._filter_buttons.items():
+            button.setEnabled(has_dataset)
+            button.setText("Applying…" if tab in self._filter_requests else label)
+        self.out_pin_btn.setEnabled(
+            has_dataset and self.current_outcome_result is not None
+            and "outcome" not in self._filter_requests
+        )
 
     def closeEvent(self, event: QCloseEvent) -> None:
-        if self.worker is None and self.discovery_worker is None:
+        if self._workers_idle():
             super().closeEvent(event)
             return
         event.ignore()
         if not self._closing:
             self._closing = True
             self._invalidate_discovery_request()
+            self._invalidate_all_filters()
             if self.worker is not None:
                 self.worker.requestInterruption()
             self.tabs.setEnabled(False)
@@ -1273,8 +1351,83 @@ class MainWindow(QMainWindow):
             self._update_job_actions()
 
     def _finish_close_if_idle(self) -> None:
-        if self.worker is None and self.discovery_worker is None:
+        if self._workers_idle():
             self.close()
+
+    def _workers_idle(self) -> bool:
+        return self.worker is None and self.discovery_worker is None and self.filter_worker is None
+
+    def _invalidate_filter(self, tab: str) -> None:
+        self._filter_requests.pop(tab, None)
+        self._pending_filters.pop(tab, None)
+        if self.filter_worker is not None and self.filter_worker.request.tab == tab:
+            self.filter_worker.requestInterruption()
+        self._update_job_actions()
+
+    def _invalidate_all_filters(self) -> None:
+        self._filter_requests.clear()
+        self._pending_filters.clear()
+        if self.filter_worker is not None:
+            self.filter_worker.requestInterruption()
+
+    def _queue_filter(
+        self, tab: str, parameters: tuple[Any, ...], compute: Callable[..., Dict[str, Any]]
+    ) -> None:
+        current = self._filter_requests.get(tab)
+        if current is not None and current.parameters == parameters:
+            return
+        if self.filter_worker is not None and self.filter_worker.request.tab == tab:
+            self.filter_worker.requestInterruption()
+        request = FilterRequest(self._dataset_generation, tab, parameters, compute)
+        self._filter_requests[tab] = request
+        self._pending_filters[tab] = request
+        self._start_pending_filter()
+        self._update_job_actions()
+
+    def _start_pending_filter(self) -> None:
+        if (
+            not self._pending_filters or self.filter_worker is not None
+            or self.bundle is None or self.worker is not None or self._closing
+        ):
+            return
+        tab = next(iter(self._pending_filters))
+        request = self._pending_filters.pop(tab)
+        self.filter_worker = FilterWorker(self.bundle, request, self)
+        self.filter_worker.finished.connect(self._on_filter_stopped, Qt.QueuedConnection)
+        self.filter_worker.start()
+
+    @Slot()
+    def _on_filter_stopped(self) -> None:
+        worker = self.filter_worker
+        if worker is None or self.sender() is not worker:
+            return
+        self.filter_worker = None
+        request = worker.request
+        result, error = worker.result, worker.error
+        worker.result = None
+        worker.deleteLater()
+        if self._closing:
+            self._finish_close_if_idle()
+            return
+
+        tab = request.tab
+        current = (
+            request.dataset_generation == self._dataset_generation
+            and self._filter_requests.get(tab) is request
+        )
+        if current:
+            self._filter_requests.pop(tab)
+            if result is not None:
+                if tab == "outcome":
+                    self._show_outcome_filter(result)
+                elif tab == "rework":
+                    self._show_rework_filter(result)
+                else:
+                    self._show_sequence_filter(result)
+        self._start_pending_filter()
+        self._update_job_actions()
+        if current and error is not None:
+            QMessageBox.critical(self, "Filter Error", error)
 
     # ------------------------------------------------------------------
     # Dynamic Population & Interactive Filter Execution
@@ -1283,7 +1436,16 @@ class MainWindow(QMainWindow):
         """Populate dynamic dropdowns and initial views from an AnalysisBundle."""
         self._dataset_generation += 1
         self._invalidate_discovery_request()
+        self._invalidate_all_filters()
+        if self.bundle is not None:
+            self._clear_filter_results()
         self.bundle = bundle
+        self._displayed_case_id = None
+        self._case_index = (
+            bundle.case_offsets if bundle.case_offsets is not None
+            else bundle.df.groupby("case:concept:name", sort=False).indices
+        )
+        self._case_details = bundle.case_stats.set_index("case_id")
 
         v = bundle.validation
         ov = bundle.overview
@@ -1408,6 +1570,9 @@ class MainWindow(QMainWindow):
         if not bundle.case_stats.empty:
             first_cid = str(bundle.case_stats.iloc[0]["case_id"])
             self._load_case_trace(first_cid)
+        else:
+            self.explorer_trace_table.set_dataframe(pd.DataFrame())
+            self.explorer_case_header.setText("<b>Selected Case:</b> None")
 
         # Populate the chart and start mining when their tabs are viewed.
         self._applied_discovery = None
@@ -1436,6 +1601,20 @@ class MainWindow(QMainWindow):
         elif tab is self.discovery_tab and self._initial_discovery_pending:
             self.run_discovery_async()
 
+    def _clear_filter_results(self) -> None:
+        self.current_outcome_result = None
+        for table in (
+            self.out_cases_table, self.rw_cases_table, self.rw_evidence_table,
+            self.seq_witness_table,
+        ):
+            table.set_dataframe(pd.DataFrame())
+        for card in (
+            self.out_card_rule, self.out_card_cases, self.out_card_mean, self.out_card_med_max,
+            self.rw_card_cases, self.rw_card_share, self.rw_card_events, self.rw_card_resources,
+            self.seq_card_ans, self.seq_card_count, self.seq_card_denom, self.seq_card_pct,
+        ):
+            card.set_metrics("-")
+
     @staticmethod
     def _set_combo_if_exists(
         combo: QComboBox, target: str, fallback: Optional[str] = None
@@ -1450,7 +1629,7 @@ class MainWindow(QMainWindow):
     # Tab 2 Handlers (Activity & Endpoint Filter)
     # ------------------------------------------------------------------
     def apply_outcome_filter(self) -> None:
-        if not self.bundle:
+        if self.bundle is None or self.worker is not None or self._closing:
             return
         act = self.out_activity_combo.currentText()
         if not act:
@@ -1458,19 +1637,22 @@ class MainWindow(QMainWindow):
         mode = self.out_mode_combo.currentData() or "contains"
         lc = self.out_lifecycle_combo.currentText() or "All"
 
-        preset = self.bundle.ex_11_7.get("accepted_filter")
-        if preset is not None and (act, mode, lc) == (
-            preset["activity"], preset["mode"], preset["lifecycle"]
-        ):
-            res = preset
-        else:
-            res = filter_by_activity_rule(
-                self.bundle.df,
-                self.bundle.case_stats,
-                activity=act,
-                mode=mode,
-                lifecycle=lc,
+        outcome = self.bundle.ex_11_7
+        presets = outcome.get("outcome_filters", (outcome.get("accepted_filter"),))
+        preset = next((
+            result for result in presets
+            if result is not None and (act, mode, lc) == (
+                result["activity"], result["mode"], result["lifecycle"]
             )
+        ), None)
+        if preset is not None:
+            self._invalidate_filter("outcome")
+            self._show_outcome_filter(preset)
+            self._update_job_actions()
+        else:
+            self._queue_filter("outcome", (act, mode, lc), filter_by_activity_rule)
+
+    def _show_outcome_filter(self, res: Dict[str, Any]) -> None:
         self.current_outcome_result = res
 
         self.out_card_rule.set_metrics(
@@ -1491,7 +1673,7 @@ class MainWindow(QMainWindow):
         self.out_cases_table.set_dataframe(res["cases_table"])
 
     def pin_current_outcome_filter(self) -> None:
-        if not self.current_outcome_result:
+        if not self.current_outcome_result or not self.out_pin_btn.isEnabled():
             return
         r = self.current_outcome_result
         row = {
@@ -1528,7 +1710,7 @@ class MainWindow(QMainWindow):
         )
 
     def apply_rework_filter(self) -> None:
-        if not self.bundle:
+        if self.bundle is None or self.worker is not None or self._closing:
             return
         act = self.rw_activity_combo.currentText()
         if not act:
@@ -1545,25 +1727,27 @@ class MainWindow(QMainWindow):
             and min_cnt == preset["min_count"]
             and (not same_res or excl_empty == preset["exclude_empty_resource"])
         ):
-            res = preset
             # Presets expose legacy column names. Keep the interactive schema.
-            cases_table = res["cases_table"].rename(columns={
+            cases_table = preset["cases_table"].rename(columns={
                 "complete_count": "matching_occurrences",
                 "same_resource_complete_count": "same_resource_occurrences",
                 "total_case_completes": "total_case_occurrences",
                 "complete_timestamps": "timestamps",
             })
+            self._invalidate_filter("rework")
+            self._show_rework_filter({
+                **preset, "cases_table": cases_table, "activity": act, "lifecycle": lc
+            })
         else:
-            res = filter_rework_and_resource(
-                self.bundle.df,
-                self.bundle.case_stats,
-                activity=act,
-                lifecycle=lc,
-                min_count=min_cnt,
-                same_resource=same_res,
-                exclude_empty_resource=excl_empty,
+            self._queue_filter(
+                "rework", (act, lc, min_cnt, same_res, excl_empty), filter_rework_and_resource
             )
-            cases_table = res["cases_table"]
+
+    def _show_rework_filter(self, res: Dict[str, Any]) -> None:
+        same_res = res["same_resource"]
+        min_cnt = res["min_count"]
+        lc = res["lifecycle"]
+        act = res["activity"]
 
         scope_str = "Same Resource" if same_res else "Any Resource"
         if same_res and not res["has_resource"]:
@@ -1594,7 +1778,7 @@ class MainWindow(QMainWindow):
             resource_value = f"{res['distinct_resources']:,} resource groups"
             resource_note = "Includes unidentified groups"
         self.rw_card_resources.set_metrics(resource_value, resource_note)
-        self.rw_cases_table.set_dataframe(cases_table)
+        self.rw_cases_table.set_dataframe(res["cases_table"])
 
         ev_df = res["evidence_events"]
         if not ev_df.empty:
@@ -1625,7 +1809,7 @@ class MainWindow(QMainWindow):
         self.apply_sequence_filter()
 
     def apply_sequence_filter(self) -> None:
-        if not self.bundle:
+        if self.bundle is None or self.worker is not None or self._closing:
             return
         act_a = self.seq_first_combo.currentText()
         act_b = self.seq_second_combo.currentText()
@@ -1639,19 +1823,16 @@ class MainWindow(QMainWindow):
             preset["first_activity"], preset["second_activity"],
             preset["relation"], preset["lifecycle"],
         ):
-            res = preset
+            self._invalidate_filter("sequence")
+            self._show_sequence_filter(preset)
         else:
-            res = filter_sequence_relation(
-                self.bundle.df,
-                self.bundle.case_stats,
-                first_activity=act_a,
-                second_activity=act_b,
-                relation=rel,
-                lifecycle=lc,
+            self._queue_filter(
+                "sequence", (act_a, act_b, rel, lc), filter_sequence_relation
             )
 
-        rel_symbol = "... →" if rel == "eventually_follows" else "→"
-        pattern = f"{act_a} {rel_symbol} {act_b} · Lifecycle {lc}"
+    def _show_sequence_filter(self, res: Dict[str, Any]) -> None:
+        rel_symbol = "... →" if res["relation"] == "eventually_follows" else "→"
+        pattern = f"{res['first_activity']} {rel_symbol} {res['second_activity']} · Lifecycle {res['lifecycle']}"
         self.seq_card_ans.set_metrics(
             res["answer_yes_no"], res["lifecycle_notice"] or pattern
         )
@@ -1791,9 +1972,9 @@ class MainWindow(QMainWindow):
             self._load_case_trace(cid)
 
     def _on_explorer_highlight_changed(self) -> None:
-        cid = self.explorer_cases_table.get_selected_case_id()
-        if cid:
-            self._load_case_trace(cid)
+        highlights = self._get_active_highlight_set()
+        self.explorer_trace_table.model.set_highlight_activities(highlights)
+        self._reveal_trace_highlight(highlights)
 
     def _get_active_highlight_set(self) -> Set[str]:
         if self.explorer_highlight_combo.currentIndex() <= 0:
@@ -1803,36 +1984,42 @@ class MainWindow(QMainWindow):
     def _load_case_trace(self, case_id: str) -> None:
         if not self.bundle:
             return
-        trace_df = get_case_trace(self.bundle.df, case_id)
-        cs_row = self.bundle.case_stats[
-            self.bundle.case_stats["case_id"] == str(case_id)
-        ]
-        if not cs_row.empty:
-            r = cs_row.iloc[0]
+        case_id = str(case_id)
+        highlights = self._get_active_highlight_set()
+        if case_id == self._displayed_case_id:
+            self._reveal_trace_highlight(highlights)
+            return
+        trace_df = get_case_trace(self.bundle.df, case_id, case_index=self._case_index)
+        if case_id in self._case_details.index:
+            r = self._case_details.loc[case_id]
             self.explorer_case_header.setText(
-                f"<b>Selected Case:</b> <code>{case_id}</code> | "
+                f"<b>Selected Case:</b> <code>{escape(case_id)}</code> | "
                 f"<b>Events:</b> {int(r['event_count'])} | "
                 f"<b>Cycle Time:</b> {float(r['duration_days']):.2f} days "
                 f"({float(r['duration_days']):.4f} d) | "
-                f"<b>End Activity:</b> <code>{r['end_activity']}</code>"
+                f"<b>End Activity:</b> <code>{escape(r['end_activity'])}</code>"
             )
         else:
             self.explorer_case_header.setText(
-                f"<b>Selected Case:</b> <code>{case_id}</code>"
+                f"<b>Selected Case:</b> <code>{escape(case_id)}</code>"
             )
 
-        hl = self._get_active_highlight_set()
-        self.explorer_trace_table.set_dataframe(trace_df, highlight_activities=hl)
-        if not trace_df.empty and "activity" in trace_df.columns:
-            matches = trace_df.index[trace_df["activity"].isin(hl)].tolist()
-            if matches:
-                src_idx = self.explorer_trace_table.model.index(matches[0], 0)
-                proxy_idx = self.explorer_trace_table.proxy.mapFromSource(src_idx)
-                if proxy_idx.isValid():
-                    self.explorer_trace_table.table.scrollTo(
-                        proxy_idx, QAbstractItemView.PositionAtCenter
-                    )
-                    self.explorer_trace_table.table.selectRow(proxy_idx.row())
+        self._displayed_case_id = case_id
+        self.explorer_trace_table.set_dataframe(trace_df, highlight_activities=highlights)
+        self._reveal_trace_highlight(highlights)
+
+    def _reveal_trace_highlight(self, highlights: Set[str]) -> None:
+        trace = self.explorer_trace_table
+        df = trace.model.dataframe()
+        if df.empty:
+            return
+        matches = df["activity"].isin(highlights).to_numpy()
+        if matches.any():
+            source_index = trace.model.index(int(matches.argmax()), 0)
+            proxy_index = trace.proxy.mapFromSource(source_index)
+            if proxy_index.isValid():
+                trace.table.scrollTo(proxy_index, QAbstractItemView.PositionAtCenter)
+                trace.table.selectRow(proxy_index.row())
 
     # ------------------------------------------------------------------
     # Tab 7 Handlers (Process Discovery & DFG)
