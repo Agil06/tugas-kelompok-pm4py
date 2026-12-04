@@ -390,10 +390,22 @@ def filter_rework_and_resource(
     exclude_empty_resource: bool = True,
 ) -> Dict[str, Any]:
     """General filter for repeated activity occurrences and resource constraints."""
-    total_cases = int(len(case_stats))
-    duration_map = dict(zip(case_stats["case_id"], case_stats["duration_days"]))
-    min_count = max(1, int(min_count))
+    return _analyze_rework_selection(
+        _select_rework_events(df, activity, lifecycle), case_stats, min_count,
+        same_resource=same_resource, exclude_empty_resource=exclude_empty_resource,
+    )
 
+
+@dataclass(frozen=True)
+class _ReworkSelection:
+    activity: str
+    lifecycle: str
+    lifecycle_notice: Optional[str]
+    activity_events: pd.DataFrame
+    matching_events: pd.DataFrame
+
+
+def _select_rework_events(df: pd.DataFrame, activity: str, lifecycle: str) -> _ReworkSelection:
     act_norm = df["concept:name"].astype(str).str.strip().str.lower()
     target_norm = activity.strip().lower()
     act_df = df[act_norm == target_norm]
@@ -406,6 +418,21 @@ def filter_rework_and_resource(
     else:
         filtered_events = act_df
     lc_label = (lifecycle or "").strip() if lc_mask is not None or lifecycle_notice else "All"
+    return _ReworkSelection(activity, lc_label, lifecycle_notice, act_df, filtered_events)
+
+
+def _analyze_rework_selection(
+    selection: _ReworkSelection,
+    case_stats: pd.DataFrame,
+    min_count: int,
+    *,
+    same_resource: bool,
+    exclude_empty_resource: bool,
+) -> Dict[str, Any]:
+    total_cases = int(len(case_stats))
+    duration_map = dict(zip(case_stats["case_id"], case_stats["duration_days"]))
+    min_count = max(1, int(min_count))
+    act_df, filtered_events = selection.activity_events, selection.matching_events
     has_resource = "org:resource" in filtered_events.columns
     exclusion_applied = same_resource and has_resource and exclude_empty_resource
 
@@ -521,9 +548,9 @@ def filter_rework_and_resource(
             distinct_resources = int(resources[~act_res_res_invalid(resources)].nunique())
 
     return {
-        "activity": activity,
-        "lifecycle": lc_label,
-        "lifecycle_notice": lifecycle_notice,
+        "activity": selection.activity,
+        "lifecycle": selection.lifecycle,
+        "lifecycle_notice": selection.lifecycle_notice,
         "min_count": min_count,
         "same_resource": same_resource,
         "exclude_empty_resource": exclude_empty_resource,
@@ -748,23 +775,12 @@ def analyze_11_15_and_11_18(
     target_activity: str = "W_Assess Potential Fraud",
 ) -> Tuple[Dict[str, Any], Dict[str, Any]]:
     """Wrapper returning case-level and same-resource repetition results."""
-    res_15 = filter_rework_and_resource(
-        df,
-        case_stats,
-        activity=target_activity,
-        lifecycle="complete",
-        min_count=2,
-        same_resource=False,
-        exclude_empty_resource=True,
+    selection = _select_rework_events(df, target_activity, "complete")
+    res_15 = _analyze_rework_selection(
+        selection, case_stats, 2, same_resource=False, exclude_empty_resource=True,
     )
-    res_18 = filter_rework_and_resource(
-        df,
-        case_stats,
-        activity=target_activity,
-        lifecycle="complete",
-        min_count=2,
-        same_resource=True,
-        exclude_empty_resource=True,
+    res_18 = _analyze_rework_selection(
+        selection, case_stats, 2, same_resource=True, exclude_empty_resource=True,
     )
 
     # Keep backwards-compatible column aliases for unit tests

@@ -248,8 +248,9 @@ def _petri_net_to_graph(
     net: Any,
     im: Any,
     fm: Any,
-    algorithm_name: str,
-) -> Tuple[List[GraphNode], List[GraphEdge], pd.DataFrame]:
+    *,
+    include_element_rows: bool = False,
+) -> Tuple[List[GraphNode], List[GraphEdge], List[Dict[str, Any]]]:
     nodes: List[GraphNode] = []
     edges: List[GraphEdge] = []
     in_deg = defaultdict(int)
@@ -282,15 +283,16 @@ def _petri_net_to_graph(
                 detail=f"Place: {p.name} | in={in_deg[p.name]}, out={out_deg[p.name]}",
             )
         )
-        table_rows.append(
-            {
-                "element_type": "Place",
-                "name": p.name,
-                "label": lbl or p.name,
-                "in_degree": in_deg[p.name],
-                "out_degree": out_deg[p.name],
-            }
-        )
+        if include_element_rows:
+            table_rows.append(
+                {
+                    "element_type": "Place",
+                    "name": p.name,
+                    "label": lbl or p.name,
+                    "in_degree": in_deg[p.name],
+                    "out_degree": out_deg[p.name],
+                }
+            )
 
     for t in net.transitions:
         nid = f"t::{t.name}"
@@ -309,15 +311,16 @@ def _petri_net_to_graph(
                 ),
             )
         )
-        table_rows.append(
-            {
-                "element_type": "Silent Transition (tau)" if is_tau else "Transition",
-                "name": t.name,
-                "label": lbl,
-                "in_degree": in_deg[t.name],
-                "out_degree": out_deg[t.name],
-            }
-        )
+        if include_element_rows:
+            table_rows.append(
+                {
+                    "element_type": "Silent Transition (tau)" if is_tau else "Transition",
+                    "name": t.name,
+                    "label": lbl,
+                    "in_degree": in_deg[t.name],
+                    "out_degree": out_deg[t.name],
+                }
+            )
 
     place_names = {p.name for p in net.places}
     for arc in net.arcs:
@@ -335,8 +338,7 @@ def _petri_net_to_graph(
         )
 
     compute_sugiyama_layout(nodes, edges, direction="LR")
-    table_df = pd.DataFrame(table_rows)
-    return nodes, edges, table_df
+    return nodes, edges, table_rows
 
 
 def discover_process_model(
@@ -548,7 +550,7 @@ def discover_process_model(
     # ------------------------------------------------------------------
     if algorithm == "alpha":
         net, im, fm = pm4py.discover_petri_net_alpha(sub_df)
-        nodes, edges, _ = _petri_net_to_graph(net, im, fm, "alpha")
+        nodes, edges, _ = _petri_net_to_graph(net, im, fm)
 
         # Build footprint / causal relation table from directly-follows relation
         freq_dfg, _, _ = pm4py.discover_dfg(sub_df)
@@ -661,7 +663,7 @@ def discover_process_model(
                     )
 
         for act, node_obj in heu_net.nodes.items():
-            for out_node, edge_list in node_obj.output_connections.items():
+            for out_node in node_obj.output_connections:
                 tgt = out_node.node_name
                 if tgt not in used_acts:
                     continue
@@ -720,7 +722,7 @@ def discover_process_model(
         net, im, fm = pm4py.discover_petri_net_inductive(
             sub_df, noise_threshold=float(noise_threshold)
         )
-        nodes, edges, table_df = _petri_net_to_graph(net, im, fm, "inductive_petri")
+        nodes, edges, element_rows = _petri_net_to_graph(net, im, fm, include_element_rows=True)
         tau_cnt = sum(1 for t in net.transitions if t.label is None)
         vis_cnt = len(net.transitions) - tau_cnt
         kpis = [
@@ -733,7 +735,7 @@ def discover_process_model(
             algorithm=algorithm,
             nodes=nodes,
             edges=edges,
-            table_df=table_df,
+            table_df=pd.DataFrame(element_rows),
             kpis=kpis,
             direction="LR",
         )

@@ -11,8 +11,9 @@ tugas-kelompok-pm4py/
 ├── bpic17_app/
 │   ├── __init__.py               # Metadata versi paket
 │   ├── __main__.py               # Entrypoint aplikasi (`python -m bpic17_app`)
-│   ├── analyzer.py               # Mesin analisis PM4Py & pandas (impor, filter, durasi, ekspor CSV)
+│   ├── analyzer.py               # Mesin analisis PM4Py & pandas (impor, filter, durasi, ringkasan)
 │   ├── discovery.py              # Process Discovery PM4Py (DFG, Alpha, Heuristics, Inductive) & Sugiyama layout
+│   ├── exporting.py              # Penulisan CSV dan metadata pendamping
 │   ├── graph_view.py             # Kanvas vector interaktif PySide6 (zoom, pan, drag node, Bezier edges)
 │   └── gui.py                    # Antarmuka desktop PySide6, QThread worker, & grafik Matplotlib
 ├── tests_app/
@@ -26,7 +27,9 @@ tugas-kelompok-pm4py/
 
 ## 2. Langkah Instalasi di Komputer Lain
 
-**Prasyarat:** Python `>= 3.11` (teruji pada Python 3.12).
+**Prasyarat Python** `>= 3.11`.
+
+**Lingkungan uji integrasi** Windows 11 (build 26200), Python `3.13.7`, PM4Py `2.7.23.13`, PySide6 `6.12.0`, pandas `3.1.1`, NumPy `2.5.5`, dan Matplotlib `3.11.2`. Versi ini mencatat kombinasi yang diuji dengan log sintetis, termasuk `.xes` dan `.xes.gz`.
 
 1. **Clone / ekstrak source code** lalu masuk ke direktori proyek:
    ```powershell
@@ -43,11 +46,20 @@ tugas-kelompok-pm4py/
      python3 -m venv .venv
      source .venv/bin/activate
      ```
-3. **Instal seluruh dependency dari `requirements.txt`:**
+3. **Instal paket yang diperlukan dari `requirements.txt`.**
    ```powershell
    pip install -r requirements.txt
    ```
-   *(Menginstal `pm4py` otomatis turut menginstal `pandas`, `numpy`, `matplotlib`, `lxml`, `scipy`, `tqdm`, dll.)*
+
+### Pembaca XES
+
+Aplikasi memakai `pm4py.read_xes` dengan pilihan pembaca bawaan PM4Py. Pada versi yang diuji, PM4Py memilih `r4pm` jika tersedia, lalu `rustxes` sebagai alternatif. Tanpa keduanya, PM4Py memakai pembaca bawaannya. Uji `.xes` dan `.xes.gz` menggunakan `iterparse` melalui `lxml`.
+
+`r4pm`, Polars, dan PyArrow bersifat opsional untuk instalasi dasar. Jika memakai `r4pm`, pasang dukungan Polars dan PyArrow agar PM4Py dapat mengonversi hasil impor ke pandas. Kombinasi opsional ini belum diuji dalam uji integrasi tersebut. [Dokumentasi Rust4PM](https://rust4pm.aarkue.eu/docs/how-to/use-with-pm4py/) · [Konversi Polars ke pandas](https://docs.pola.rs/py-polars/html/reference/dataframe/api/polars.DataFrame.to_pandas.html)
+
+```powershell
+python -m pip install "r4pm[polars]" pyarrow
+```
 
 ---
 
@@ -58,17 +70,30 @@ Pastikan virtual environment aktif, lalu jalankan:
 ```powershell
 python -m bpic17_app
 ```
-Atau langsung memuat file `.xes` tertentu lewat argumen CLI:
+Untuk memuat file `.xes` atau `.xes.gz` saat aplikasi dibuka, gunakan `--xes`.
 ```powershell
 python -m bpic17_app --xes "path/ke/BPI Challenge 2017.xes"
 ```
 
+Jika argumen `--xes` berisi path yang hilang atau menunjuk ke folder, terminal menampilkan pesan kesalahan dan aplikasi keluar dengan kode `2`. Tanpa `--xes`, aplikasi memuat `ignore_TUGAS-PM4PY/BPI Challenge 2017.xes` jika file tersebut tersedia, atau membuka jendela untuk memilih log.
+
 ### Alur Kerja di Aplikasi
-1. **Impor Dataset XES:** Klik tombol **Open XES File...** di pojok kiri atas (atau menu `File → Open XES Event Log...`) lalu pilih file `.xes` / `.xes.gz`. Proses parsing berjalan di *background thread* (`QThread`) dengan progress bar sehingga antarmuka tidak membeku.
-2. **Eksplorasi Menu Tab:** Pilih salah satu dari 6 tab utama di bagian atas untuk melihat ringkasan, menerapkan filter dinamis, atau menganalisis bottleneck durasi.
-3. **Inspeksi Bukti Kasus (*Case Explorer*):** Pada tabel hasil filter mana pun, klik **Inspect Case in Explorer** (atau *double-click* baris case) untuk langsung membuka urutan event kronologis lengkap (timestamp, aktivitas, lifecycle, resource, OfferID) beserta *highlight* bukti.
-4. **Ekspor, Reload & Reset:** Klik **Export CSV** di setiap tabel untuk menyimpan data tabel atau **Export Summary (CSV)** untuk ringkasan metrik. **Reload File** membaca ulang file, menghitung ulang hasil dengan pengaturan yang telah diterapkan, dan mempertahankan pilihan kontrol serta pencarian. **Reset Filters** mengembalikan kontrol, pencarian, dan tabel perbandingan ke nilai awal menggunakan log yang sudah dimuat. Reload membangun ulang tabel perbandingan dari preset log yang diperbarui.
-5. **Info Versi Environment:** Klik **About** di pojok kanan atas untuk melihat versi Python, PM4Py, pandas, numpy, dan PySide6.
+
+Klik **Open XES File...** atau pilih **File → Open XES Event Log...** untuk membuka log. Gunakan tujuh tab berikut untuk bekerja dengan dataset yang aktif.
+
+| Tab | Fungsi |
+| --- | --- |
+| **Log Overview** | Periksa kualitas impor, jumlah case dan event, durasi, serta atribut log. |
+| **Activity & Endpoint Filter** | Pilih aktivitas atau aturan awal/akhir trace. Gunakan **Pin to Comparison** untuk membandingkan hasil dengan preset. |
+| **Rework & Resource Filter** | Cari aktivitas berulang pada tingkat case atau oleh resource yang sama. Periksa tabel event bukti. |
+| **Sequence & Follower Filter** | Cari hubungan langsung atau tidak langsung dan periksa pasangan event saksi. |
+| **Duration & Activity Prevalence** | Terapkan batas durasi, lalu periksa histogram dan prevalensi aktivitas pada kelompok fast dan slow. |
+| **Case Explorer** | Cari ID case atau pilih **Inspect Case in Explorer** dari hasil yang menyediakan aksi itu. Periksa trace kronologis dan sorotan event. |
+| **Process Discovery & DFG** | Pilih algoritma dan parameter, jalankan discovery, lalu periksa grafik interaktif dan tabel model. |
+
+**Reload File** membaca ulang log, menghitung hasil dengan pengaturan terakhir yang diterapkan, dan memulihkan kontrol serta pencarian. Tabel perbandingan dimulai dari preset log yang diperbarui. **Reset Filters** mengembalikan kontrol, pencarian, dan tabel perbandingan ke nilai awal dengan log yang sudah dimuat. **About** menampilkan versi Python dan pustaka utama.
+
+Impor dan analisis awal, perhitungan filter yang belum tersedia, discovery, serta penulisan ekspor berjalan di `QThread`. Discovery awal dimulai saat tab discovery pertama kali digunakan. Penerapan hasil ke widget dan model Qt, pembaruan grafik, dan rasterisasi PNG berjalan di thread GUI. Pembangunan scene untuk model besar dilakukan bertahap.
 
 ### Validasi Data dan Interpretasi Hasil
 
@@ -101,6 +126,8 @@ python -m bpic17_app --xes "path/ke/BPI Challenge 2017.xes"
 ## 4. Pemetaan Soal Bab 11 (`BPIC-2017.pdf`) ke Navigasi Menu Aplikasi
 
 Antarmuka aplikasi disusun berdasarkan fungsi analitik Process Mining yang umum agar pengguna dapat mengeksplorasi log secara bebas. Berikut pemetaan tiap soal wajib (dan fitur tambahan) ke tab menu serta pengaturan filter yang dipilih:
+
+Angka BPIC17 pada tabel berasal dari dokumentasi proyek sebelumnya. Uji integrasi fase akhir memakai log sintetis dan belum memverifikasi angka tersebut atau mencocokkan pemetaan dengan PDF soal.
 
 | Soal / Kebutuhan | Menu Tab di Aplikasi | Navigasi & Pengaturan Filter | Output & Bukti yang Ditampilkan |
 | :--- | :--- | :--- | :--- |

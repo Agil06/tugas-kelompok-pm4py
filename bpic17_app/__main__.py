@@ -6,8 +6,6 @@ import argparse
 import os
 import sys
 
-from bpic17_app.gui import launch_app
-
 
 def main() -> int:
     parser = argparse.ArgumentParser(
@@ -17,15 +15,20 @@ def main() -> int:
         "--xes",
         type=str,
         default=None,
-        help="Optional path to a .xes file to load automatically on startup.",
+        help="Optional path to an .xes or .xes.gz file to load on startup.",
     )
     args = parser.parse_args()
 
     xes_path = args.xes
-    if xes_path is None:
+    if xes_path is not None:
+        if not os.path.isfile(xes_path):
+            parser.error(f"--xes must point to an existing file: {xes_path!r}")
+    else:
         default_bpic = os.path.join("ignore_TUGAS-PM4PY", "BPI Challenge 2017.xes")
         if os.path.isfile(default_bpic):
             xes_path = default_bpic
+
+    from bpic17_app.gui import launch_app
 
     return launch_app(initial_xes=xes_path)
 
