@@ -12,7 +12,9 @@ import pandas as pd
 from pandas.testing import assert_frame_equal
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
-from PySide6.QtCore import QPointF, Qt
+from tempfile import TemporaryDirectory
+
+from PySide6.QtCore import QPointF, QSettings, Qt
 from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QApplication, QLabel, QMessageBox
 
@@ -42,6 +44,41 @@ class TestResponsiveViews(unittest.TestCase):
         while not predicate() and time.monotonic() < deadline:
             QTest.qWait(5)
         self.assertTrue(predicate(), "Timed out waiting for the view")
+
+    def test_workspace_navigation_and_theme_persist_without_reloading(self):
+        with TemporaryDirectory() as folder:
+            preferences = QSettings(str(Path(folder) / "view.ini"), QSettings.IniFormat)
+            win = MainWindow(settings=preferences)
+            try:
+                win.populate_from_bundle(replace(self.fixture))
+                win.show()
+                self.assertEqual(win._theme_name, "dark")
+                for index, button in win._nav_buttons.items():
+                    button.click()
+                    self.assertEqual(win.tabs.currentIndex(), index)
+                    self.assertTrue(button.isChecked())
+                    self.until(win._workers_idle)
+                win._nav_buttons[5].click()
+                win.open_case_in_explorer("CASE_04_BOTH_ACCEPT_REFUSE")
+                bundle, trace = win.bundle, win.explorer_trace_table.model.dataframe()
+                win.sidebar_btn.click()
+                self.assertEqual(win.sidebar.width(), 60)
+                win.theme_btn.click()
+                self.assertEqual(win._theme_name, "light")
+                self.assertIs(win.bundle, bundle)
+                self.assertIs(win.explorer_trace_table.model.dataframe(), trace)
+                self.assertEqual(win.tabs.currentIndex(), 5)
+                self.assertTrue(win._workers_idle())
+            finally:
+                win.close()
+                self.until(win._workers_idle)
+            restored = MainWindow(settings=preferences)
+            try:
+                self.assertEqual(restored._theme_name, "light")
+                self.assertTrue(restored._sidebar_collapsed)
+                self.assertIsNone(restored.bundle)
+            finally:
+                restored.close()
 
     def test_search_coalesces_typing_and_enter_applies_immediately(self):
         table = SearchableTableWidget("Example results")

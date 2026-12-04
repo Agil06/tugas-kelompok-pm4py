@@ -79,9 +79,9 @@ Jika argumen `--xes` berisi path yang hilang atau menunjuk ke folder, terminal m
 
 ### Alur Kerja di Aplikasi
 
-Klik **Open XES File...** atau pilih **File → Open XES Event Log...** untuk membuka log. Gunakan tujuh tab berikut untuk bekerja dengan dataset yang aktif.
+Klik **Open XES File...** atau pilih **File → Open XES Event Log...** untuk membuka log. Sidebar mengelompokkan tujuh halaman ke dalam **Workspace**, **Process Analysis**, dan **Process Discovery**. Gunakan tombol di bagian atas sidebar untuk beralih ke tampilan ikon. Tombol tema di bagian bawah beralih antara mode gelap dan terang. Tema, keadaan sidebar, geometri jendela, dan ukuran panel serta kolom yang diatur pengguna disimpan untuk sesi berikutnya.
 
-| Tab | Fungsi |
+| Halaman | Fungsi |
 | --- | --- |
 | **Log Overview** | Periksa kualitas impor, jumlah case dan event, durasi, serta atribut log. |
 | **Activity & Endpoint Filter** | Pilih aktivitas atau aturan awal/akhir trace. Gunakan **Pin to Comparison** untuk membandingkan hasil dengan preset. |
@@ -89,7 +89,7 @@ Klik **Open XES File...** atau pilih **File → Open XES Event Log...** untuk me
 | **Sequence & Follower Filter** | Cari hubungan langsung atau tidak langsung dan periksa pasangan event saksi. |
 | **Duration & Activity Prevalence** | Terapkan batas durasi, lalu periksa histogram dan prevalensi aktivitas pada kelompok fast dan slow. |
 | **Case Explorer** | Cari ID case atau pilih **Inspect Case in Explorer** dari hasil yang menyediakan aksi itu. Periksa trace kronologis dan sorotan event. |
-| **Process Discovery & DFG** | Pilih algoritma dan parameter, jalankan discovery, lalu periksa grafik interaktif dan tabel model. |
+| **Process Discovery & DFG** | Pilih algoritma dan parameter, jalankan discovery, lalu periksa grafik dan tabel relasi di **Model Inspector**. Tutup inspector untuk memperluas grafik. Gunakan **Fit View** untuk melihat seluruh model atau **1:1** untuk kembali ke ukuran aktual. |
 
 **Reload File** membaca ulang log, menghitung hasil dengan pengaturan terakhir yang diterapkan, dan memulihkan kontrol serta pencarian. Tabel perbandingan dimulai dari preset log yang diperbarui. **Reset Filters** mengembalikan kontrol, pencarian, dan tabel perbandingan ke nilai awal dengan log yang sudah dimuat. **About** menampilkan versi Python dan pustaka utama.
 

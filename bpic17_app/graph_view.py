@@ -32,6 +32,9 @@ from PySide6.QtWidgets import (
 from bpic17_app.discovery import DiscoveryResult, GraphEdge, GraphNode
 
 
+from bpic17_app.theme import DARK
+
+
 PNG_PROVENANCE_KEY = "PM4Py Provenance"
 
 
@@ -51,20 +54,19 @@ def save_png_image(img: QImage, file_path: str) -> None:
         raise OSError(f"Could not replace the PNG: {destination.errorString()}")
 
 
-def _heat_color(heat: float) -> QColor:
-    """Interpolate heat (0..1) from slate-blue to amber to red."""
-    h = max(0.0, min(1.0, float(heat)))
-    if h < 0.5:
-        t = h / 0.5
-        r = int(56 + (245 - 56) * t)
-        g = int(189 + (158 - 189) * t)
-        b = int(248 + (11 - 248) * t)
-    else:
-        t = (h - 0.5) / 0.5
-        r = int(245 + (239 - 245) * t)
-        g = int(158 + (68 - 158) * t)
-        b = int(11 + (68 - 11) * t)
-    return QColor(r, g, b)
+def _graph_colors(item: QGraphicsItem) -> dict[str, str]:
+    return getattr(item.scene(), "colors", DARK)
+
+
+def _heat_color(heat: float, colors: dict[str, str]) -> QColor:
+    weight = max(0.0, min(1.0, float(heat)))
+    cold = QColor(colors["info"])
+    hot = QColor(colors["warning"])
+    return QColor.fromRgbF(
+        cold.redF() + (hot.redF() - cold.redF()) * weight,
+        cold.greenF() + (hot.greenF() - cold.greenF()) * weight,
+        cold.blueF() + (hot.blueF() - cold.blueF()) * weight,
+    )
 
 
 class DraggableNodeItem(QGraphicsItem):
@@ -110,71 +112,72 @@ class DraggableNodeItem(QGraphicsItem):
     ) -> None:
         rect = QRectF(-self._w / 2.0, -self._h / 2.0, self._w, self._h)
         selected = self.isSelected()
+        colors = _graph_colors(self)
         kind = self.node.kind
 
         if kind in ("start", "end", "place"):
             fill = (
-                QColor("#065f46")
+                QColor(colors["selected"])
                 if kind == "start"
-                else (QColor("#7f1d1d") if kind == "end" else QColor("#1e293b"))
+                else (QColor(colors["selected"]) if kind == "end" else QColor(colors["elevated"]))
             )
             border = (
-                QColor("#38bdf8")
+                QColor(colors["info"])
                 if selected
                 else (
-                    QColor("#34d399")
+                    QColor(colors["success"])
                     if kind == "start"
-                    else (QColor("#f87171") if kind == "end" else QColor("#94a3b8"))
+                    else (QColor(colors["danger"]) if kind == "end" else QColor(colors["secondary"]))
                 )
             )
             painter.setBrush(QBrush(fill))
             painter.setPen(QPen(border, 2.5 if selected else 1.8))
             painter.drawEllipse(rect)
             if self.node.label:
-                painter.setPen(QColor("#f8fafc"))
+                painter.setPen(QColor(colors["text"]))
                 painter.setFont(QFont("Segoe UI", 8, QFont.Bold))
                 painter.drawText(rect, Qt.AlignCenter, self.node.label)
             elif kind == "place":
                 # Small dot center for clarity
-                painter.setBrush(QBrush(QColor("#475569")))
+                painter.setBrush(QBrush(QColor(colors["strong"])))
                 painter.setPen(Qt.NoPen)
                 painter.drawEllipse(QPointF(0, 0), 3.0, 3.0)
             return
 
         if kind == "tau":
-            painter.setBrush(QBrush(QColor("#020617")))
-            painter.setPen(QPen(QColor("#38bdf8") if selected else QColor("#64748b"), 2.0))
+            painter.setBrush(QBrush(QColor(colors["input"])))
+            painter.setPen(QPen(QColor(colors["info"]) if selected else QColor(colors["muted"]), 2.0))
             painter.drawRoundedRect(rect, 4, 4)
-            painter.setPen(QColor("#cbd5e1"))
+            painter.setPen(QColor(colors["secondary"]))
             painter.setFont(QFont("Segoe UI", 10, QFont.Bold))
             painter.drawText(rect, Qt.AlignCenter, "τ")
             return
 
         if kind == "operator":
-            painter.setBrush(QBrush(QColor("#312e81")))
-            painter.setPen(QPen(QColor("#38bdf8") if selected else QColor("#818cf8"), 2.0))
+            painter.setBrush(QBrush(QColor(colors["selected"])))
+            painter.setPen(QPen(QColor(colors["info"]) if selected else QColor(colors["periwinkle"]), 2.0))
             painter.drawRoundedRect(rect, 10, 10)
-            painter.setPen(QColor("#f8fafc"))
+            painter.setPen(QColor(colors["text"]))
             painter.setFont(QFont("Segoe UI", 11, QFont.Bold))
             painter.drawText(rect, Qt.AlignCenter, self.node.label)
             return
 
         # Activity / Transition card
-        base_color = QColor("#1e293b")
+        base_color = QColor(colors["elevated"])
         if self.node.heat > 0.65:
-            base_color = QColor("#2a1e2e")
-        border_col = QColor("#38bdf8") if selected else _heat_color(self.node.heat)
+            base_color = QColor(colors["selected"])
+        border_col = QColor(colors["info"]) if selected else _heat_color(self.node.heat, colors)
         painter.setBrush(QBrush(base_color))
         painter.setPen(QPen(border_col, 2.5 if selected else 1.6))
         painter.drawRoundedRect(rect, 8, 8)
 
-        painter.setPen(QColor("#f8fafc"))
+        painter.setPen(QColor(colors["text"]))
         painter.setFont(QFont("Segoe UI", 9, QFont.DemiBold))
         if self.node.subtitle:
             top_r = QRectF(rect.left() + 6, rect.top() + 4, rect.width() - 12, 22)
             bot_r = QRectF(rect.left() + 6, rect.top() + 26, rect.width() - 12, 18)
             painter.drawText(top_r, Qt.AlignCenter | Qt.TextSingleLine, self.node.label)
-            painter.setPen(QColor("#38bdf8"))
+            painter.setPen(QColor(colors["info"]))
             painter.setFont(QFont("Segoe UI", 8))
             painter.drawText(bot_r, Qt.AlignCenter | Qt.TextSingleLine, self.node.subtitle)
         else:
@@ -325,9 +328,10 @@ class CurvedEdgeItem(QGraphicsPathItem):
         option: QStyleOptionGraphicsItem,
         widget: Optional[QWidget] = None,
     ) -> None:
-        base_col = _heat_color(self.edge.heat)
+        colors = _graph_colors(self)
+        base_col = _heat_color(self.edge.heat, colors)
         if self._highlighted or self.isSelected():
-            col = QColor("#f8fafc")
+            col = QColor(colors["text"])
             width = 3.2
         else:
             col = base_col
@@ -347,10 +351,10 @@ class CurvedEdgeItem(QGraphicsPathItem):
         ):
             painter.setFont(self._label_font)
             pill = self._label_rect()
-            painter.setBrush(QBrush(QColor("#0f172a")))
+            painter.setBrush(QBrush(QColor(colors["input"])))
             painter.setPen(QPen(col, 1.0))
             painter.drawRoundedRect(pill, 4, 4)
-            painter.setPen(QColor("#f8fafc"))
+            painter.setPen(QColor(colors["text"]))
             painter.drawText(pill, Qt.AlignCenter, self.edge.label)
 
     def itemChange(self, change: QGraphicsItem.GraphicsItemChange, value):
@@ -365,6 +369,7 @@ class ProcessGraphView(QGraphicsView):
 
     item_inspected = Signal(str)
     build_state_changed = Signal(bool)
+    zoom_changed = Signal(float)
     BATCH_SIZE = 160
     BATCH_THRESHOLD = 640
 
@@ -385,7 +390,7 @@ class ProcessGraphView(QGraphicsView):
         self.setFocusPolicy(Qt.StrongFocus)
         self.setAccessibleName("Process model graph")
         self.setAccessibleDescription("N and P inspect graph elements. Plus and minus zoom. Zero fits the model.")
-        self.setStyleSheet("background-color: #0b1120; border: 1px solid #334155; border-radius: 6px;")
+        self.set_theme(DARK)
 
         self._node_items: Dict[str, DraggableNodeItem] = {}
         self._inspect_items: List[QGraphicsItem] = []
@@ -471,10 +476,31 @@ class ProcessGraphView(QGraphicsView):
     def _complete_build(self) -> None:
         self._build_items = None
         self.fit_graph()
+        if self.transform().m11() < 0.65 and self._graph_bounds is not None:
+            self.resetTransform()
+            self.scale(0.65, 0.65)
+            first_node = next(iter(self._node_items.values()))
+            self.centerOn(first_node)
+            self.zoom_changed.emit(self.transform().m11())
         self.build_state_changed.emit(False)
 
     def _invalidate_bounds(self) -> None:
         self._graph_bounds = None
+
+    def set_theme(self, colors: dict[str, str]) -> None:
+        self._scene.colors = colors
+        self.setBackgroundBrush(QColor(colors["input"]))
+        self._scene.update()
+        self.viewport().update()
+
+    def zoom_by(self, factor: float) -> None:
+        target = max(0.025, min(8.0, self.transform().m11() * factor))
+        ratio = target / self.transform().m11()
+        self.scale(ratio, ratio)
+        self.zoom_changed.emit(target)
+
+    def reset_zoom(self) -> None:
+        self.zoom_by(1.0 / self.transform().m11())
 
     def fit_graph(self) -> None:
         if self.is_building or not self._node_items:
@@ -482,13 +508,14 @@ class ProcessGraphView(QGraphicsView):
         if self._graph_bounds is None:
             self._graph_bounds = self._scene.itemsBoundingRect()
             self._scene.setSceneRect(self._graph_bounds.adjusted(-60, -60, 60, 60))
-        self.fitInView(self._graph_bounds.adjusted(-40, -40, 40, 40), Qt.KeepAspectRatio)
+        self.fitInView(self._graph_bounds.adjusted(-28, -28, 28, 28), Qt.KeepAspectRatio)
+        self.zoom_changed.emit(self.transform().m11())
 
     def keyPressEvent(self, event: QKeyEvent) -> None:
         key = event.key()
         if key in (Qt.Key_Plus, Qt.Key_Equal, Qt.Key_Minus):
             factor = 1.0 / 1.15 if key == Qt.Key_Minus else 1.15
-            self.scale(factor, factor)
+            self.zoom_by(factor)
         elif key == Qt.Key_0:
             self.fit_graph()
         elif key in (Qt.Key_N, Qt.Key_P) and self._inspect_items and not self.is_building:
@@ -506,7 +533,7 @@ class ProcessGraphView(QGraphicsView):
 
     def wheelEvent(self, event: QWheelEvent) -> None:
         factor = 1.15 if event.angleDelta().y() > 0 else 1.0 / 1.15
-        self.scale(factor, factor)
+        self.zoom_by(factor)
 
     def export_png(self, file_path: str) -> None:
         save_png_image(self.snapshot_png(), file_path)
@@ -525,7 +552,7 @@ class ProcessGraphView(QGraphicsView):
         img = QImage(w, h, QImage.Format_ARGB32)
         if img.isNull():
             raise OSError("Could not allocate the graph image.")
-        img.fill(QColor("#0b1120"))
+        img.fill(QColor(self._scene.colors["input"]))
         painter = QPainter(img)
         if not painter.isActive():
             raise OSError("Could not start rendering the graph image.")
