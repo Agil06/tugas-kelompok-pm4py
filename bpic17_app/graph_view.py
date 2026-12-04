@@ -3,14 +3,16 @@
 from __future__ import annotations
 
 import math
-from typing import Dict, List, Optional, Tuple
+from typing import Dict, Iterator, List, Optional, Tuple
 
-from PySide6.QtCore import QPointF, QRectF, Qt, Signal
+from PySide6.QtCore import QPointF, QRectF, Qt, QTimer, Signal
 from PySide6.QtGui import (
     QBrush,
     QColor,
     QFont,
+    QFontMetricsF,
     QImage,
+    QKeyEvent,
     QPainter,
     QPainterPath,
     QPen,
@@ -48,10 +50,11 @@ def _heat_color(heat: float) -> QColor:
 class DraggableNodeItem(QGraphicsItem):
     """Interactive vector node supporting drag, selection, and dynamic edge updates."""
 
-    def __init__(self, node: GraphNode, on_select=None) -> None:
+    def __init__(self, node: GraphNode, on_select=None, on_move=None) -> None:
         super().__init__()
         self.node = node
         self._on_select = on_select
+        self._on_move = on_move
         self.edges: List["CurvedEdgeItem"] = []
 
         self.setPos(node.x, node.y)
@@ -165,6 +168,8 @@ class DraggableNodeItem(QGraphicsItem):
         if change == QGraphicsItem.ItemPositionHasChanged:
             for e in self.edges:
                 e.update_geometry()
+            if self._on_move:
+                self._on_move()
         elif change == QGraphicsItem.ItemSelectedHasChanged:
             is_sel = bool(value)
             for e in self.edges:
@@ -194,6 +199,10 @@ class CurvedEdgeItem(QGraphicsPathItem):
         self._highlighted = False
         self._arrow_poly = QPolygonF()
         self._label_pos = QPointF()
+        self._label_font = QFont("Segoe UI", 8, QFont.DemiBold)
+        metrics = QFontMetricsF(self._label_font)
+        self._label_width = metrics.horizontalAdvance(edge.label) + 10
+        self._label_height = metrics.height() + 4
 
         self.setZValue(1.0)
         self.setFlag(QGraphicsItem.ItemIsSelectable, True)
@@ -279,7 +288,16 @@ class CurvedEdgeItem(QGraphicsPathItem):
         self._arrow_poly = QPolygonF([tip, p_left, p_right])
 
     def boundingRect(self) -> QRectF:
-        return super().boundingRect().adjusted(-60, -24, 60, 24)
+        bounds = super().boundingRect().adjusted(-10, -10, 10, 10)
+        return bounds.united(self._label_rect().adjusted(-1, -1, 1, 1)) if self.edge.label else bounds
+
+    def _label_rect(self) -> QRectF:
+        return QRectF(
+            self._label_pos.x() - self._label_width / 2,
+            self._label_pos.y() - self._label_height / 2,
+            self._label_width,
+            self._label_height,
+        )
 
     def paint(
         self,
@@ -303,18 +321,12 @@ class CurvedEdgeItem(QGraphicsPathItem):
         painter.setPen(Qt.NoPen)
         painter.drawPolygon(self._arrow_poly)
 
-        if self.edge.label:
-            font = QFont("Segoe UI", 8, QFont.DemiBold)
-            painter.setFont(font)
-            fm = painter.fontMetrics()
-            tw = fm.horizontalAdvance(self.edge.label) + 10
-            th = fm.height() + 4
-            pill = QRectF(
-                self._label_pos.x() - tw / 2.0,
-                self._label_pos.y() - th / 2.0,
-                tw,
-                th,
-            )
+        if self.edge.label and (
+            widget is None or self.isSelected() or self._highlighted
+            or QStyleOptionGraphicsItem.levelOfDetailFromTransform(painter.worldTransform()) >= 0.45
+        ):
+            painter.setFont(self._label_font)
+            pill = self._label_rect()
             painter.setBrush(QBrush(QColor("#0f172a")))
             painter.setPen(QPen(col, 1.0))
             painter.drawRoundedRect(pill, 4, 4)
@@ -332,6 +344,9 @@ class ProcessGraphView(QGraphicsView):
     """Interactive zoomable, pannable, draggable vector canvas for process models."""
 
     item_inspected = Signal(str)
+    build_state_changed = Signal(bool)
+    BATCH_SIZE = 160
+    BATCH_THRESHOLD = 640
 
     def __init__(self, parent: Optional[QWidget] = None) -> None:
         super().__init__(parent)
@@ -347,21 +362,57 @@ class ProcessGraphView(QGraphicsView):
         self.setTransformationAnchor(QGraphicsView.AnchorUnderMouse)
         self.setResizeAnchor(QGraphicsView.AnchorViewCenter)
         self.setViewportUpdateMode(QGraphicsView.SmartViewportUpdate)
+        self.setFocusPolicy(Qt.StrongFocus)
+        self.setAccessibleName("Process model graph")
+        self.setAccessibleDescription("N and P inspect graph elements. Plus and minus zoom. Zero fits the model.")
         self.setStyleSheet("background-color: #0b1120; border: 1px solid #334155; border-radius: 6px;")
 
         self._node_items: Dict[str, DraggableNodeItem] = {}
+        self._inspect_items: List[QGraphicsItem] = []
+        self._inspect_index: Optional[int] = None
+        self._graph_bounds: Optional[QRectF] = None
+        self._build_items: Optional[Iterator[None]] = None
+        self._build_timer = QTimer(self)
+        self._build_timer.setSingleShot(True)
+        self._build_timer.timeout.connect(self._build_batch)
+
+    @property
+    def is_building(self) -> bool:
+        return self._build_items is not None
 
     def render_discovery(self, result: DiscoveryResult) -> None:
+        self._build_timer.stop()
+        self._build_items = None
         self._scene.clear()
         self._node_items.clear()
+        self._inspect_items.clear()
+        self._inspect_index = None
+        self._invalidate_bounds()
 
         if not result.nodes:
+            self._scene.setSceneRect(QRectF())
+            self.build_state_changed.emit(False)
             return
 
+        items = self._add_graph_items(result)
+        if len(result.nodes) + len(result.edges) <= self.BATCH_THRESHOLD:
+            for _ in items:
+                pass
+            self._complete_build()
+        else:
+            self._build_items = items
+            self.build_state_changed.emit(True)
+            self._build_timer.start(0)
+
+    def _add_graph_items(self, result: DiscoveryResult) -> Iterator[None]:
         for node in result.nodes:
-            item = DraggableNodeItem(node, on_select=self.item_inspected.emit)
+            item = DraggableNodeItem(
+                node, on_select=self.item_inspected.emit, on_move=self._invalidate_bounds
+            )
             self._scene.addItem(item)
             self._node_items[node.id] = item
+            self._inspect_items.append(item)
+            yield None
 
         edge_pairs = {(e.source, e.target) for e in result.edges}
         for edge in result.edges:
@@ -379,15 +430,55 @@ class ProcessGraphView(QGraphicsView):
                 on_select=self.item_inspected.emit,
             )
             self._scene.addItem(e_item)
+            self._inspect_items.append(e_item)
+            yield None
 
-        bounds = self._scene.itemsBoundingRect().adjusted(-60, -60, 60, 60)
-        self._scene.setSceneRect(bounds)
+    def _build_batch(self) -> None:
+        if self._build_items is None:
+            return
+        try:
+            for _ in range(self.BATCH_SIZE):
+                next(self._build_items)
+        except StopIteration:
+            self._complete_build()
+            return
+        self._build_timer.start(0)
+
+    def _complete_build(self) -> None:
+        self._build_items = None
         self.fit_graph()
+        self.build_state_changed.emit(False)
+
+    def _invalidate_bounds(self) -> None:
+        self._graph_bounds = None
 
     def fit_graph(self) -> None:
-        if self._scene.items():
-            bounds = self._scene.itemsBoundingRect().adjusted(-40, -40, 40, 40)
-            self.fitInView(bounds, Qt.KeepAspectRatio)
+        if self.is_building or not self._node_items:
+            return
+        if self._graph_bounds is None:
+            self._graph_bounds = self._scene.itemsBoundingRect()
+            self._scene.setSceneRect(self._graph_bounds.adjusted(-60, -60, 60, 60))
+        self.fitInView(self._graph_bounds.adjusted(-40, -40, 40, 40), Qt.KeepAspectRatio)
+
+    def keyPressEvent(self, event: QKeyEvent) -> None:
+        key = event.key()
+        if key in (Qt.Key_Plus, Qt.Key_Equal, Qt.Key_Minus):
+            factor = 1.0 / 1.15 if key == Qt.Key_Minus else 1.15
+            self.scale(factor, factor)
+        elif key == Qt.Key_0:
+            self.fit_graph()
+        elif key in (Qt.Key_N, Qt.Key_P) and self._inspect_items and not self.is_building:
+            direction = 1 if key == Qt.Key_N else -1
+            start = self._inspect_index if self._inspect_index is not None else (-1 if direction > 0 else 0)
+            self._inspect_index = (start + direction) % len(self._inspect_items)
+            item = self._inspect_items[self._inspect_index]
+            self._scene.clearSelection()
+            item.setSelected(True)
+            self.ensureVisible(item)
+        else:
+            super().keyPressEvent(event)
+            return
+        event.accept()
 
     def wheelEvent(self, event: QWheelEvent) -> None:
         factor = 1.15 if event.angleDelta().y() > 0 else 1.0 / 1.15

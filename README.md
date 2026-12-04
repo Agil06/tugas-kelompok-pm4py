@@ -67,7 +67,7 @@ python -m bpic17_app --xes "path/ke/BPI Challenge 2017.xes"
 1. **Impor Dataset XES:** Klik tombol **Open XES File...** di pojok kiri atas (atau menu `File → Open XES Event Log...`) lalu pilih file `.xes` / `.xes.gz`. Proses parsing berjalan di *background thread* (`QThread`) dengan progress bar sehingga antarmuka tidak membeku.
 2. **Eksplorasi Menu Tab:** Pilih salah satu dari 6 tab utama di bagian atas untuk melihat ringkasan, menerapkan filter dinamis, atau menganalisis bottleneck durasi.
 3. **Inspeksi Bukti Kasus (*Case Explorer*):** Pada tabel hasil filter mana pun, klik **Inspect Case in Explorer** (atau *double-click* baris case) untuk langsung membuka urutan event kronologis lengkap (timestamp, aktivitas, lifecycle, resource, OfferID) beserta *highlight* bukti.
-4. **Ekspor & Reset:** Klik **Export CSV** di setiap tabel untuk menyimpan daftar case/bukti terpilih, **Export Summary (CSV)** di bar atas untuk ringkasan metrik, atau **Reload / Reset Filters** untuk memuat ulang analisis.
+4. **Ekspor, Reload & Reset:** Klik **Export CSV** di setiap tabel untuk menyimpan data tabel atau **Export Summary (CSV)** untuk ringkasan metrik. **Reload File** membaca ulang file, menghitung ulang hasil dengan pengaturan yang telah diterapkan, dan mempertahankan pilihan kontrol serta pencarian. **Reset Filters** mengembalikan kontrol, pencarian, dan tabel perbandingan ke nilai awal menggunakan log yang sudah dimuat. Reload membangun ulang tabel perbandingan dari preset log yang diperbarui.
 5. **Info Versi Environment:** Klik **About** di pojok kanan atas untuk melihat versi Python, PM4Py, pandas, numpy, dan PySide6.
 
 ### Validasi Data dan Interpretasi Hasil

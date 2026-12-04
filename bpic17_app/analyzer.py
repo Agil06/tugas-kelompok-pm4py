@@ -34,6 +34,7 @@ class AnalysisBundle:
     ex_11_22: Dict[str, Any]
     fast_slow: Dict[str, Any]
     case_offsets: Optional[Dict[str, slice]] = None
+    duration_histogram: Optional[Tuple[np.ndarray, np.ndarray]] = None
 
 
 def get_environment_info() -> Dict[str, str]:
@@ -984,6 +985,7 @@ def run_full_analysis(
     ex_11_15, ex_11_18 = analyze_11_15_and_11_18(df, case_stats)
     ex_11_22 = analyze_11_22(df, case_stats)
     fast_slow = analyze_fast_slow(df, case_stats)
+    duration_histogram = np.histogram(case_stats["duration_days"], bins=50)
 
     report("Ready.", 100)
     return AnalysisBundle(
@@ -999,6 +1001,7 @@ def run_full_analysis(
         ex_11_22=ex_11_22,
         fast_slow=fast_slow,
         case_offsets=case_offsets,
+        duration_histogram=duration_histogram,
     )
 
 

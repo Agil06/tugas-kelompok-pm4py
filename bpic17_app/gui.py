@@ -18,13 +18,17 @@ import pandas as pd
 from PySide6.QtCore import (
     QAbstractTableModel,
     QModelIndex,
+    QRect,
+    QSignalBlocker,
+    QSize,
     QSortFilterProxyModel,
+    QTimer,
     Qt,
     QThread,
     Signal,
     Slot,
 )
-from PySide6.QtGui import QAction, QCloseEvent, QColor, QFont, QFontMetrics
+from PySide6.QtGui import QAction, QCloseEvent, QColor, QFont, QFontMetrics, QResizeEvent
 from PySide6.QtWidgets import (
     QAbstractItemView,
     QApplication,
@@ -36,6 +40,8 @@ from PySide6.QtWidgets import (
     QHBoxLayout,
     QHeaderView,
     QLabel,
+    QLayout,
+    QLayoutItem,
     QLineEdit,
     QMainWindow,
     QMessageBox,
@@ -374,6 +380,17 @@ class FilterRequest:
     compute: Callable[..., Dict[str, Any]]
 
 
+@dataclass
+class ViewSettings:
+    combo_text: tuple[str, ...]
+    spin_values: tuple[int | float, ...]
+    exclude_empty_resources: bool
+    searches: tuple[str, ...]
+    selected_case: Optional[str]
+    applied_filters: Dict[str, tuple[Any, ...]]
+    discovery: Optional[DiscoveryParameters]
+
+
 class FilterWorker(QThread):
     """Compute one filter against the active dataset snapshot."""
 
@@ -400,6 +417,85 @@ class FilterWorker(QThread):
             self.frames = None
 
 
+class WrappingLayout(QLayout):
+    """Arrange controls left to right, wrapping whole controls when space runs out."""
+
+    def __init__(self, parent: Optional[QWidget] = None) -> None:
+        super().__init__(parent)
+        self._items: List[QLayoutItem] = []
+        self.setSpacing(8)
+
+    def addItem(self, item: QLayoutItem) -> None:
+        self._items.append(item)
+
+    def count(self) -> int:
+        return len(self._items)
+
+    def itemAt(self, index: int) -> Optional[QLayoutItem]:
+        return self._items[index] if 0 <= index < len(self._items) else None
+
+    def takeAt(self, index: int) -> Optional[QLayoutItem]:
+        return self._items.pop(index) if 0 <= index < len(self._items) else None
+
+    def hasHeightForWidth(self) -> bool:
+        return True
+
+    def heightForWidth(self, width: int) -> int:
+        return self._arrange(QRect(0, 0, width, 0), False)
+
+    def minimumSize(self) -> QSize:
+        minimum = QSize(0, 0)
+        for item in self._items:
+            if not item.isEmpty():
+                minimum = minimum.expandedTo(item.minimumSize())
+        margins = self.contentsMargins()
+        return minimum + QSize(margins.left() + margins.right(), margins.top() + margins.bottom())
+
+    def sizeHint(self) -> QSize:
+        return self.minimumSize()
+
+    def setGeometry(self, rect: QRect) -> None:
+        super().setGeometry(rect)
+        self._arrange(rect, True)
+
+    def _arrange(self, rect: QRect, apply: bool) -> int:
+        margins = self.contentsMargins()
+        start_x = rect.x() + margins.left()
+        limit = max(start_x, rect.x() + rect.width() - margins.right())
+        x, y, row_height = start_x, rect.y() + margins.top(), 0
+        for item in self._items:
+            if item.isEmpty():
+                continue
+            width = min(item.sizeHint().width(), limit - start_x)
+            height = item.heightForWidth(width) if item.hasHeightForWidth() else item.sizeHint().height()
+            if x > start_x and x + width > limit:
+                x, y, row_height = start_x, y + row_height + self.spacing(), 0
+            if apply:
+                item.setGeometry(QRect(x, y, width, height))
+            x += width + self.spacing()
+            row_height = max(row_height, height)
+        return y + row_height + margins.bottom() - rect.y()
+
+
+def _add_labeled_control(layout: QLayout, text: str, control: QWidget) -> QWidget:
+    group = QWidget()
+    row = QHBoxLayout(group)
+    row.setContentsMargins(0, 0, 0, 0)
+    label = QLabel(text)
+    label.setStyleSheet("font-weight: 600")
+    label.setBuddy(control)
+    control.setAccessibleName(text.replace("&", "").rstrip(":"))
+    if isinstance(control, QComboBox):
+        control.setSizeAdjustPolicy(QComboBox.AdjustToMinimumContentsLengthWithIcon)
+        control.setMinimumContentsLength(18)
+        control.setToolTip(control.currentText())
+        control.currentTextChanged.connect(control.setToolTip)
+    row.addWidget(label)
+    row.addWidget(control)
+    layout.addWidget(group)
+    return group
+
+
 class KpiCard(QFrame):
     """Compact metric card displaying title, primary value, and subtitle."""
 
@@ -412,14 +508,17 @@ class KpiCard(QFrame):
     ) -> None:
         super().__init__(parent)
         self.setObjectName("Card")
+        self.setMinimumWidth(130)
         layout = QVBoxLayout(self)
         layout.setContentsMargins(10, 8, 10, 8)
         layout.setSpacing(2)
 
         self.title_lbl = QLabel(title)
         self.title_lbl.setObjectName("CardTitle")
+        self.title_lbl.setWordWrap(True)
         self.value_lbl = QLabel(value)
         self.value_lbl.setObjectName("CardValue")
+        self.value_lbl.setWordWrap(True)
         self.sub_lbl = QLabel(subtitle)
         self.sub_lbl.setObjectName("CardSub")
         self.sub_lbl.setWordWrap(True)
@@ -434,9 +533,10 @@ class KpiCard(QFrame):
 
 
 class SearchableTableWidget(QWidget):
-    """Reusable table view with instant search filter, row count label, and CSV export."""
+    """Reusable table view with debounced search, row count, and CSV export."""
 
     case_selected = Signal(str)
+    search_applied = Signal()
 
     def __init__(
         self,
@@ -444,25 +544,31 @@ class SearchableTableWidget(QWidget):
         enable_inspect_btn: bool = False,
         highlight_activities: Optional[Set[str]] = None,
         parent: Optional[QWidget] = None,
+        *,
+        case_id_only: bool = False,
     ) -> None:
         super().__init__(parent)
         layout = QVBoxLayout(self)
         layout.setContentsMargins(0, 0, 0, 0)
         layout.setSpacing(6)
 
-        header_row = QHBoxLayout()
+        header_row = WrappingLayout()
+        header_row.setContentsMargins(0, 0, 0, 0)
         self.title_lbl = QLabel(f"<b>{title}</b>")
+        self.title_lbl.setWordWrap(True)
         self.search_input = QLineEdit()
-        self.search_input.setPlaceholderText("Search rows...")
+        self.search_input.setPlaceholderText("Search case IDs…" if case_id_only else "Search rows…")
+        self.search_input.setAccessibleName(f"Search {title}")
+        self.search_input.setClearButtonEnabled(True)
         self.count_lbl = QLabel("0 rows")
 
-        header_row.addWidget(self.title_lbl)
-        header_row.addStretch()
+        layout.addWidget(self.title_lbl)
         header_row.addWidget(self.search_input)
         header_row.addWidget(self.count_lbl)
 
         if enable_inspect_btn:
-            self.inspect_btn = QPushButton("Inspect Case in Explorer")
+            self.inspect_btn = QPushButton("Inspect Case")
+            self.inspect_btn.setAccessibleName("Inspect selected case in Case Explorer")
             self.inspect_btn.clicked.connect(self._emit_selected_case)
             header_row.addWidget(self.inspect_btn)
         else:
@@ -479,10 +585,11 @@ class SearchableTableWidget(QWidget):
         self.proxy = QSortFilterProxyModel(self)
         self.proxy.setSourceModel(self.model)
         self.proxy.setFilterCaseSensitivity(Qt.CaseInsensitive)
-        self.proxy.setFilterKeyColumn(-1)
+        self.proxy.setFilterKeyColumn(0 if case_id_only else -1)
         self.proxy.setSortRole(Qt.EditRole)
 
         self.table = QTableView()
+        self.table.setAccessibleName(title)
         self.table.setModel(self.proxy)
         self.table.setAlternatingRowColors(True)
         self.table.setSelectionBehavior(QAbstractItemView.SelectRows)
@@ -491,9 +598,15 @@ class SearchableTableWidget(QWidget):
         self.proxy.sort(-1)
         self.table.horizontalHeader().setStretchLastSection(True)
         self.table.horizontalHeader().setSectionResizeMode(QHeaderView.Interactive)
-        self.table.doubleClicked.connect(self._on_double_click)
+        self.table.activated.connect(self._on_double_click)
 
+        self._applied_search = ""
+        self._search_timer = QTimer(self)
+        self._search_timer.setSingleShot(True)
+        self._search_timer.setInterval(160)
+        self._search_timer.timeout.connect(self.apply_search)
         self.search_input.textChanged.connect(self._on_search_changed)
+        self.search_input.returnPressed.connect(self.apply_search)
         layout.addWidget(self.table)
 
     def set_dataframe(
@@ -527,21 +640,39 @@ class SearchableTableWidget(QWidget):
             self.table.setColumnWidth(col_idx, max(80, min(320, max_w)))
 
     def _on_search_changed(self, text: str) -> None:
+        if text:
+            self._search_timer.start()
+        else:
+            self.apply_search()
+
+    def set_search(self, text: str) -> None:
+        self.search_input.setText(text)
+        self.apply_search()
+
+    def apply_search(self) -> None:
+        self._search_timer.stop()
+        text = self.search_input.text()
+        if text == self._applied_search:
+            return
+        self._applied_search = text
         self.proxy.setFilterFixedString(text)
         self._update_count()
+        self.search_applied.emit()
 
     def _update_count(self) -> None:
         shown = self.proxy.rowCount()
         total = self.model.rowCount()
-        self.count_lbl.setText(f"{shown:,} / {total:,} rows")
+        self.count_lbl.setText(
+            "No matching rows" if total and not shown else f"{shown:,} / {total:,} rows"
+        )
 
-    def get_selected_case_id(self) -> Optional[str]:
+    def get_selected_case_id(self, *, allow_first: bool = True) -> Optional[str]:
         df = self.model.dataframe()
         if df.empty or "case_id" not in df.columns:
             return None
         indexes = self.table.selectionModel().selectedRows()
         if not indexes:
-            if self.proxy.rowCount() > 0:
+            if allow_first and self.proxy.rowCount() > 0:
                 src_idx = self.proxy.mapToSource(self.proxy.index(0, 0))
                 return str(df.iloc[src_idx.row()]["case_id"])
             return None
@@ -580,6 +711,7 @@ class MainWindow(QMainWindow):
 
     def __init__(self, initial_xes: Optional[str] = None) -> None:
         super().__init__()
+        self._adaptive_splitters: List[QSplitter] = []
         self.setWindowTitle("PM4Py Process Mining & Event Log Explorer")
         self.resize(1380, 860)
         self.setStyleSheet(APP_STYLESHEET)
@@ -590,13 +722,22 @@ class MainWindow(QMainWindow):
         self.filter_worker: Optional[FilterWorker] = None
         self._filter_requests: Dict[str, FilterRequest] = {}
         self._pending_filters: Dict[str, FilterRequest] = {}
+        self._applied_filter_settings: Dict[str, tuple[Any, ...]] = {}
+        self._filter_status_labels: Dict[str, QLabel] = {}
+        self._preserve_settings_on_import = False
         self._closing = False
         self._dataset_generation = 0
         self._discovery_request_id = 0
         self._pending_discovery: Optional[DiscoveryRequest] = None
         self._applied_discovery: Optional[DiscoveryRequest] = None
+        self._last_discovery_parameters: Optional[DiscoveryParameters] = None
         self._initial_discovery_pending = False
+        self._initial_discovery_parameters: Optional[DiscoveryParameters] = None
         self._duration_pending = False
+        self._duration_defaults: Optional[Dict[str, Any]] = None
+        self._duration_histogram = None
+        self._threshold_line = None
+        self._graph_summary = ""
         self._case_index: Mapping[str, slice | np.ndarray] = {}
         self._case_details = pd.DataFrame()
         self._displayed_case_id: Optional[str] = None
@@ -609,6 +750,15 @@ class MainWindow(QMainWindow):
 
         if initial_xes and os.path.isfile(initial_xes):
             self.start_analysis(initial_xes)
+
+    def resizeEvent(self, event: QResizeEvent) -> None:
+        super().resizeEvent(event)
+        orientation = Qt.Vertical if event.size().width() < 980 else Qt.Horizontal
+        for splitter in self._adaptive_splitters:
+            if splitter.orientation() != orientation:
+                sizes = splitter.sizes()
+                splitter.setOrientation(orientation)
+                splitter.setSizes(sizes)
 
     def _build_menu(self) -> None:
         menubar = self.menuBar()
@@ -642,16 +792,20 @@ class MainWindow(QMainWindow):
         # Top control bar
         top_frame = QFrame()
         top_frame.setObjectName("Card")
-        top_bar = QHBoxLayout(top_frame)
+        top_bar = WrappingLayout(top_frame)
         top_bar.setContentsMargins(10, 6, 10, 6)
 
         self.open_btn = QPushButton("Open XES File...")
         self.open_btn.clicked.connect(self.prompt_open_xes)
 
-        self.rerun_btn = QPushButton("Reload / Reset Filters")
+        self.rerun_btn = QPushButton("Reload File")
         self.rerun_btn.setObjectName("SecondaryBtn")
         self.rerun_btn.setEnabled(False)
         self.rerun_btn.clicked.connect(self.rerun_current_file)
+
+        self.reset_filters_btn = QPushButton("Reset Filters")
+        self.reset_filters_btn.setObjectName("SecondaryBtn")
+        self.reset_filters_btn.clicked.connect(self.reset_filters)
 
         self.export_summary_btn = QPushButton("Export Summary (CSV)")
         self.export_summary_btn.setObjectName("SecondaryBtn")
@@ -664,6 +818,8 @@ class MainWindow(QMainWindow):
 
         self.file_lbl = QLabel("<b>Dataset:</b> No XES loaded")
         self.status_lbl = QLabel("Ready — Open a .xes event log to explore.")
+        self.file_lbl.setWordWrap(True)
+        self.status_lbl.setWordWrap(True)
         self.status_lbl.setTextFormat(Qt.PlainText)
         self.progress_bar = QProgressBar()
         self.progress_bar.setFixedWidth(200)
@@ -671,8 +827,9 @@ class MainWindow(QMainWindow):
 
         top_bar.addWidget(self.open_btn)
         top_bar.addWidget(self.rerun_btn)
+        top_bar.addWidget(self.reset_filters_btn)
         top_bar.addWidget(self.export_summary_btn)
-        top_bar.addWidget(self.file_lbl, stretch=1)
+        top_bar.addWidget(self.file_lbl)
         top_bar.addWidget(self.status_lbl)
         top_bar.addWidget(self.progress_bar)
         top_bar.addWidget(self.about_btn)
@@ -681,6 +838,7 @@ class MainWindow(QMainWindow):
 
         # Main Tabs (Clean, capability-oriented names)
         self.tabs = QTabWidget()
+        self.tabs.setUsesScrollButtons(True)
         root_layout.addWidget(self.tabs, stretch=1)
 
         self._build_tab_overview()
@@ -691,10 +849,33 @@ class MainWindow(QMainWindow):
         self._build_tab_case_explorer()
         self._build_tab_discovery()
         self.tabs.currentChanged.connect(self._populate_visible_tab)
+        self._static_combo_defaults = {
+            combo: combo.currentIndex()
+            for combo in (self.out_mode_combo, self.rw_scope_combo, self.seq_rel_combo, self.disc_algo_combo)
+        }
+        self._view_combos = (
+            *self._static_combo_defaults, self.out_activity_combo, self.out_lifecycle_combo,
+            self.rw_activity_combo, self.rw_lifecycle_combo, self.seq_first_combo,
+            self.seq_second_combo, self.seq_lifecycle_combo, self.explorer_highlight_combo,
+            self.disc_lifecycle_combo,
+        )
+        self._spin_defaults = {
+            spin: spin.value() for spin in (
+                self.rw_min_spin, self.threshold_spin, self.disc_variants_spin,
+                self.disc_min_freq_spin, self.disc_dep_spin, self.disc_noise_spin,
+            )
+        }
+        self._search_tables = (
+            self.ov_activity_table, self.ov_cases_table, self.out_comparison_table,
+            self.out_cases_table, self.rw_cases_table, self.rw_evidence_table,
+            self.seq_witness_table, self.fs_comp_table, self.fs_slow_cases_table,
+            self.explorer_cases_table, self.explorer_trace_table, self.disc_table,
+        )
         self._filter_buttons = {
             "outcome": (self.out_apply_btn, self.out_apply_btn.text()),
             "rework": (self.rw_apply_btn, self.rw_apply_btn.text()),
             "sequence": (self.seq_apply_btn, self.seq_apply_btn.text()),
+            "duration": (self.recalc_fs_btn, self.recalc_fs_btn.text()),
         }
         for tab, controls in (
             ("outcome", (self.out_activity_combo, self.out_mode_combo, self.out_lifecycle_combo)),
@@ -708,6 +889,7 @@ class MainWindow(QMainWindow):
                 )
         self.rw_min_spin.valueChanged.connect(lambda _value: self._invalidate_filter("rework"))
         self.rw_exclude_empty_chk.toggled.connect(lambda _value: self._invalidate_filter("rework"))
+        self.threshold_spin.valueChanged.connect(lambda _value: self._invalidate_filter("duration"))
 
     # ------------------------------------------------------------------
     # Tab 1: Log Overview
@@ -723,7 +905,7 @@ class MainWindow(QMainWindow):
         self.validation_banner.setWordWrap(True)
         layout.addWidget(self.validation_banner)
 
-        cards_row = QHBoxLayout()
+        cards_row = WrappingLayout()
         self.ov_card_cases = KpiCard("TOTAL CASES", "-", "Unique process instances")
         self.ov_card_events = KpiCard("TOTAL EVENTS", "-", "Events across log")
         self.ov_card_mean_ct = KpiCard("MEAN CYCLE TIME", "-", "Days (unfiltered traces)")
@@ -752,6 +934,7 @@ class MainWindow(QMainWindow):
         splitter.addWidget(self.ov_activity_table)
         splitter.addWidget(self.ov_cases_table)
         splitter.setSizes([560, 760])
+        self._adaptive_splitters.append(splitter)
         layout.addWidget(splitter, stretch=1)
 
         self.tabs.addTab(tab, "Log Overview")
@@ -765,26 +948,22 @@ class MainWindow(QMainWindow):
 
         fbar = QFrame()
         fbar.setObjectName("FilterBar")
-        flayout = QHBoxLayout(fbar)
+        flayout = WrappingLayout(fbar)
         flayout.setContentsMargins(10, 6, 10, 6)
 
-        flayout.addWidget(QLabel("<b>Filter Rule:</b>"))
         self.out_mode_combo = QComboBox()
         self.out_mode_combo.addItem("Contains Activity (≥ 1 in trace)", "contains")
         self.out_mode_combo.addItem("Ends With Activity (Last event in trace)", "ends_with")
         self.out_mode_combo.addItem("Starts With Activity (First event in trace)", "starts_with")
         self.out_mode_combo.addItem("Does Not Contain Activity", "not_contains")
-        flayout.addWidget(self.out_mode_combo)
+        _add_labeled_control(flayout, "Filter &Rule:", self.out_mode_combo)
 
-        flayout.addWidget(QLabel("<b>Activity:</b>"))
         self.out_activity_combo = QComboBox()
-        self.out_activity_combo.setMinimumWidth(220)
-        flayout.addWidget(self.out_activity_combo)
+        _add_labeled_control(flayout, "&Activity:", self.out_activity_combo)
 
-        flayout.addWidget(QLabel("<b>Lifecycle:</b>"))
         self.out_lifecycle_combo = QComboBox()
         self.out_lifecycle_combo.addItem("All")
-        flayout.addWidget(self.out_lifecycle_combo)
+        _add_labeled_control(flayout, "&Lifecycle:", self.out_lifecycle_combo)
 
         self.out_apply_btn = QPushButton("Apply Filter")
         self.out_apply_btn.clicked.connect(self.apply_outcome_filter)
@@ -799,11 +978,11 @@ class MainWindow(QMainWindow):
         self.out_reset_pins_btn.setObjectName("SecondaryBtn")
         self.out_reset_pins_btn.clicked.connect(self.reset_outcome_comparison)
         flayout.addWidget(self.out_reset_pins_btn)
-        flayout.addStretch()
 
         layout.addWidget(fbar)
 
-        cards_row = QHBoxLayout()
+        cards_row = WrappingLayout()
+        self._add_filter_status(layout, "outcome")
         self.out_card_rule = KpiCard("ACTIVE FILTER RULE", "-", "Select rule & activity above")
         self.out_card_cases = KpiCard("MATCHING CASES", "-", "Cases matching rule")
         self.out_card_mean = KpiCard("MEAN CYCLE TIME", "-", "Full trace duration (days)")
@@ -843,31 +1022,26 @@ class MainWindow(QMainWindow):
 
         fbar = QFrame()
         fbar.setObjectName("FilterBar")
-        flayout = QHBoxLayout(fbar)
+        flayout = WrappingLayout(fbar)
         flayout.setContentsMargins(10, 6, 10, 6)
 
-        flayout.addWidget(QLabel("<b>Activity:</b>"))
         self.rw_activity_combo = QComboBox()
-        self.rw_activity_combo.setMinimumWidth(220)
-        flayout.addWidget(self.rw_activity_combo)
+        _add_labeled_control(flayout, "&Activity:", self.rw_activity_combo)
 
-        flayout.addWidget(QLabel("<b>Lifecycle:</b>"))
         self.rw_lifecycle_combo = QComboBox()
         self.rw_lifecycle_combo.addItem("complete")
         self.rw_lifecycle_combo.addItem("All")
-        flayout.addWidget(self.rw_lifecycle_combo)
+        _add_labeled_control(flayout, "&Lifecycle:", self.rw_lifecycle_combo)
 
-        flayout.addWidget(QLabel("<b>Min Occurrences (≥):</b>"))
         self.rw_min_spin = QSpinBox()
         self.rw_min_spin.setRange(1, 100)
         self.rw_min_spin.setValue(2)
-        flayout.addWidget(self.rw_min_spin)
+        _add_labeled_control(flayout, "&Min Occurrences (≥):", self.rw_min_spin)
 
-        flayout.addWidget(QLabel("<b>Resource Scope:</b>"))
         self.rw_scope_combo = QComboBox()
         self.rw_scope_combo.addItem("Any Resource (Case-Level Rework)", False)
         self.rw_scope_combo.addItem("Same Resource (Identical Resource in Case)", True)
-        flayout.addWidget(self.rw_scope_combo)
+        _add_labeled_control(flayout, "&Resource Scope:", self.rw_scope_combo)
 
         self.rw_exclude_empty_chk = QCheckBox("Exclude Empty / UNKNOWN Resource")
         self.rw_exclude_empty_chk.setChecked(True)
@@ -879,11 +1053,11 @@ class MainWindow(QMainWindow):
         self.rw_apply_btn = QPushButton("Apply Filter")
         self.rw_apply_btn.clicked.connect(self.apply_rework_filter)
         flayout.addWidget(self.rw_apply_btn)
-        flayout.addStretch()
 
         layout.addWidget(fbar)
 
-        cards_row = QHBoxLayout()
+        cards_row = WrappingLayout()
+        self._add_filter_status(layout, "rework")
         self.rw_card_cases = KpiCard("MATCHING CASES", "-", "Cases meeting repetition rule")
         self.rw_card_share = KpiCard("CASE SHARE (%)", "-", "Matching / Total Cases")
         self.rw_card_events = KpiCard("EVIDENCE EVENTS", "-", "Supporting event occurrences")
@@ -924,20 +1098,17 @@ class MainWindow(QMainWindow):
 
         fbar = QFrame()
         fbar.setObjectName("FilterBar")
-        flayout = QHBoxLayout(fbar)
+        flayout = WrappingLayout(fbar)
         flayout.setContentsMargins(10, 6, 10, 6)
 
-        flayout.addWidget(QLabel("<b>First Activity (A):</b>"))
         self.seq_first_combo = QComboBox()
-        self.seq_first_combo.setMinimumWidth(200)
-        flayout.addWidget(self.seq_first_combo)
+        _add_labeled_control(flayout, "&First Activity (A):", self.seq_first_combo)
 
         self.seq_swap_btn = QPushButton("⇄ Swap")
         self.seq_swap_btn.setObjectName("SecondaryBtn")
         self.seq_swap_btn.clicked.connect(self.swap_sequence_activities)
         flayout.addWidget(self.seq_swap_btn)
 
-        flayout.addWidget(QLabel("<b>Relation:</b>"))
         self.seq_rel_combo = QComboBox()
         self.seq_rel_combo.addItem(
             "Eventually Followed By (A ... → B, i < j)", "eventually_follows"
@@ -945,26 +1116,23 @@ class MainWindow(QMainWindow):
         self.seq_rel_combo.addItem(
             "Directly Followed By (adjacent after lifecycle filtering)", "directly_follows"
         )
-        flayout.addWidget(self.seq_rel_combo)
+        _add_labeled_control(flayout, "&Relation:", self.seq_rel_combo)
 
-        flayout.addWidget(QLabel("<b>Second Activity (B):</b>"))
         self.seq_second_combo = QComboBox()
-        self.seq_second_combo.setMinimumWidth(200)
-        flayout.addWidget(self.seq_second_combo)
+        _add_labeled_control(flayout, "&Second Activity (B):", self.seq_second_combo)
 
-        flayout.addWidget(QLabel("<b>Lifecycle:</b>"))
         self.seq_lifecycle_combo = QComboBox()
         self.seq_lifecycle_combo.addItem("All")
-        flayout.addWidget(self.seq_lifecycle_combo)
+        _add_labeled_control(flayout, "&Lifecycle:", self.seq_lifecycle_combo)
 
         self.seq_apply_btn = QPushButton("Apply Sequence Filter")
         self.seq_apply_btn.clicked.connect(self.apply_sequence_filter)
         flayout.addWidget(self.seq_apply_btn)
-        flayout.addStretch()
 
         layout.addWidget(fbar)
 
-        cards_row = QHBoxLayout()
+        cards_row = WrappingLayout()
+        self._add_filter_status(layout, "sequence")
         self.seq_card_ans = KpiCard("PATTERN DETECTED?", "-", "Sequence occurrence in log")
         self.seq_card_count = KpiCard("MATCHING CASES (NUMERATOR)", "-", "Cases matching A → B")
         self.seq_card_denom = KpiCard("TOTAL CASES (DENOMINATOR)", "-", "Active log cases")
@@ -997,29 +1165,32 @@ class MainWindow(QMainWindow):
 
         fbar = QFrame()
         fbar.setObjectName("FilterBar")
-        top_row = QHBoxLayout(fbar)
-        top_row.setContentsMargins(10, 6, 10, 6)
+        duration_controls = QVBoxLayout(fbar)
+        duration_controls.setContentsMargins(10, 6, 10, 6)
 
         banner = QLabel(
             "<b>Cycle Time Distribution & Fast / Slow Case Comparison:</b> "
             "Compare the share of cases containing each activity below and at or above the duration threshold."
         )
         banner.setWordWrap(True)
-        top_row.addWidget(banner, stretch=1)
+        duration_controls.addWidget(banner)
+        top_row = WrappingLayout()
+        top_row.setContentsMargins(0, 0, 0, 0)
+        duration_controls.addLayout(top_row)
 
-        top_row.addWidget(QLabel("<b>Slow Case Threshold (days):</b>"))
         self.threshold_spin = QDoubleSpinBox()
         self.threshold_spin.setRange(1.0, 365.0)
         self.threshold_spin.setValue(45.0)
         self.threshold_spin.setSingleStep(5.0)
-        top_row.addWidget(self.threshold_spin)
+        _add_labeled_control(top_row, "Slow Case &Threshold (days):", self.threshold_spin)
 
         self.recalc_fs_btn = QPushButton("Apply Split")
         self.recalc_fs_btn.clicked.connect(self._recalculate_fast_slow)
         top_row.addWidget(self.recalc_fs_btn)
         layout.addWidget(fbar)
 
-        cards_row = QHBoxLayout()
+        cards_row = WrappingLayout()
+        self._add_filter_status(layout, "duration")
         self.cfs_fast = KpiCard("FAST CASES (< THRESHOLD)", "-", "Below threshold")
         self.cfs_slow = KpiCard("SLOW CASES (≥ THRESHOLD)", "-", "At or above threshold")
         self.cfs_slow_max = KpiCard("SLOW MEAN / MAX DURATION", "-", "Cycle time in days")
@@ -1042,6 +1213,7 @@ class MainWindow(QMainWindow):
         chart_layout = QVBoxLayout(chart_frame)
         self.fs_fig = Figure(figsize=(6, 4.5), dpi=100, facecolor="#1e293b")
         self.fs_canvas = FigureCanvas(self.fs_fig)
+        self.fs_canvas.setAccessibleName("Duration histogram and activity prevalence")
         chart_layout.addWidget(self.fs_canvas)
         splitter.addWidget(chart_frame)
 
@@ -1060,6 +1232,7 @@ class MainWindow(QMainWindow):
 
         splitter.addWidget(right_splitter)
         splitter.setSizes([580, 740])
+        self._adaptive_splitters.append(splitter)
         layout.addWidget(splitter, stretch=1)
 
         self.tabs.addTab(tab, "Duration && Activity Prevalence")
@@ -1073,36 +1246,30 @@ class MainWindow(QMainWindow):
 
         fbar = QFrame()
         fbar.setObjectName("FilterBar")
-        flayout = QHBoxLayout(fbar)
+        flayout = WrappingLayout(fbar)
         flayout.setContentsMargins(10, 6, 10, 6)
 
-        flayout.addWidget(
-            QLabel(
-                "<b>Case Explorer:</b> Select any case on the left to inspect its full chronological trace."
-            )
-        )
-        flayout.addStretch()
-        flayout.addWidget(QLabel("<b>Highlight Activity:</b>"))
         self.explorer_highlight_combo = QComboBox()
-        self.explorer_highlight_combo.setMinimumWidth(240)
         self.explorer_highlight_combo.addItem("Default (Outcomes & Fraud Assessment)")
         self.explorer_highlight_combo.currentIndexChanged.connect(
             self._on_explorer_highlight_changed
         )
-        flayout.addWidget(self.explorer_highlight_combo)
+        _add_labeled_control(flayout, "&Highlight Activity:", self.explorer_highlight_combo)
         layout.addWidget(fbar)
 
         splitter = QSplitter(Qt.Horizontal)
-        self.explorer_cases_table = SearchableTableWidget("Cases in Active Log")
+        self.explorer_cases_table = SearchableTableWidget("Cases in Active Log", case_id_only=True)
         self.explorer_cases_table.table.selectionModel().selectionChanged.connect(
             self._on_explorer_case_selection_changed
         )
+        self.explorer_cases_table.search_applied.connect(self._ensure_explorer_selection)
 
         right_widget = QWidget()
         right_layout = QVBoxLayout(right_widget)
         right_layout.setContentsMargins(0, 0, 0, 0)
 
-        self.explorer_case_header = QLabel("<b>Selected Case:</b> None")
+        self.explorer_case_header = QLabel("Open an XES event log to view cases.")
+        self.explorer_case_header.setWordWrap(True)
         right_layout.addWidget(self.explorer_case_header)
 
         self.explorer_trace_table = SearchableTableWidget(
@@ -1114,6 +1281,7 @@ class MainWindow(QMainWindow):
         splitter.addWidget(self.explorer_cases_table)
         splitter.addWidget(right_widget)
         splitter.setSizes([450, 870])
+        self._adaptive_splitters.append(splitter)
         layout.addWidget(splitter, stretch=1)
 
         self.tabs.addTab(tab, "Case Explorer")
@@ -1128,10 +1296,9 @@ class MainWindow(QMainWindow):
 
         fbar = QFrame()
         fbar.setObjectName("FilterBar")
-        flayout = QHBoxLayout(fbar)
+        flayout = WrappingLayout(fbar)
         flayout.setContentsMargins(10, 6, 10, 6)
 
-        flayout.addWidget(QLabel("<b>Algorithm:</b>"))
         self.disc_algo_combo = QComboBox()
         self.disc_algo_combo.addItem("DFG (Frequency)", "dfg_frequency")
         self.disc_algo_combo.addItem("DFG (Elapsed Gaps)", "dfg_performance")
@@ -1142,43 +1309,37 @@ class MainWindow(QMainWindow):
         self.disc_algo_combo.currentIndexChanged.connect(
             self._sync_discovery_param_visibility
         )
-        flayout.addWidget(self.disc_algo_combo)
+        _add_labeled_control(flayout, "Al&gorithm:", self.disc_algo_combo)
 
-        flayout.addWidget(QLabel("<b>Lifecycle:</b>"))
         self.disc_lifecycle_combo = QComboBox()
         self.disc_lifecycle_combo.addItem("complete")
         self.disc_lifecycle_combo.addItem("All")
-        flayout.addWidget(self.disc_lifecycle_combo)
+        _add_labeled_control(flayout, "&Lifecycle:", self.disc_lifecycle_combo)
 
-        flayout.addWidget(QLabel("<b>Top Variants:</b>"))
         self.disc_variants_spin = QSpinBox()
         self.disc_variants_spin.setRange(0, 1000)
         self.disc_variants_spin.setValue(20)
         self.disc_variants_spin.setSpecialValueText("All")
-        flayout.addWidget(self.disc_variants_spin)
+        _add_labeled_control(flayout, "Top &Variants:", self.disc_variants_spin)
 
-        self.disc_min_freq_lbl = QLabel("<b>Min Edge Freq:</b>")
         self.disc_min_freq_spin = QSpinBox()
         self.disc_min_freq_spin.setRange(1, 1000000)
         self.disc_min_freq_spin.setValue(1)
-        flayout.addWidget(self.disc_min_freq_lbl)
-        flayout.addWidget(self.disc_min_freq_spin)
+        self.disc_min_freq_group = _add_labeled_control(
+            flayout, "&Min Edge Freq:", self.disc_min_freq_spin
+        )
 
-        self.disc_dep_lbl = QLabel("<b>Dep. Threshold:</b>")
         self.disc_dep_spin = QDoubleSpinBox()
         self.disc_dep_spin.setRange(0.0, 1.0)
         self.disc_dep_spin.setSingleStep(0.05)
         self.disc_dep_spin.setValue(0.50)
-        flayout.addWidget(self.disc_dep_lbl)
-        flayout.addWidget(self.disc_dep_spin)
+        self.disc_dep_group = _add_labeled_control(flayout, "&Dependency:", self.disc_dep_spin)
 
-        self.disc_noise_lbl = QLabel("<b>Noise Threshold:</b>")
         self.disc_noise_spin = QDoubleSpinBox()
         self.disc_noise_spin.setRange(0.0, 1.0)
         self.disc_noise_spin.setSingleStep(0.05)
         self.disc_noise_spin.setValue(0.20)
-        flayout.addWidget(self.disc_noise_lbl)
-        flayout.addWidget(self.disc_noise_spin)
+        self.disc_noise_group = _add_labeled_control(flayout, "&Noise Threshold:", self.disc_noise_spin)
 
         self.disc_run_btn = QPushButton("Discover")
         self.disc_run_btn.clicked.connect(self.run_discovery_async)
@@ -1193,7 +1354,6 @@ class MainWindow(QMainWindow):
         self.disc_export_btn.setObjectName("SecondaryBtn")
         self.disc_export_btn.clicked.connect(self._export_discovery_png)
         flayout.addWidget(self.disc_export_btn)
-        flayout.addStretch()
 
         layout.addWidget(fbar)
 
@@ -1202,7 +1362,7 @@ class MainWindow(QMainWindow):
         self.disc_status_lbl.setWordWrap(True)
         layout.addWidget(self.disc_status_lbl)
 
-        cards_row = QHBoxLayout()
+        cards_row = WrappingLayout()
         self.disc_kpis = [KpiCard(title) for title in DISCOVERY_KPI_TITLES]
         for c in self.disc_kpis:
             cards_row.addWidget(c)
@@ -1218,7 +1378,9 @@ class MainWindow(QMainWindow):
         self.disc_graph_view = ProcessGraphView()
         self.disc_inspect_lbl = QLabel("Scroll to zoom · Drag canvas or nodes · Click node/edge to inspect")
         self.disc_inspect_lbl.setStyleSheet("color: #94a3b8; font-size: 12px; padding: 2px 4px;")
+        self.disc_inspect_lbl.setWordWrap(True)
         self.disc_graph_view.item_inspected.connect(self.disc_inspect_lbl.setText)
+        self.disc_graph_view.build_state_changed.connect(self._on_graph_build_state)
 
         graph_layout.addWidget(self.disc_graph_view, stretch=1)
         graph_layout.addWidget(self.disc_inspect_lbl)
@@ -1228,6 +1390,7 @@ class MainWindow(QMainWindow):
         splitter.addWidget(graph_container)
         splitter.addWidget(self.disc_table)
         splitter.setSizes([860, 460])
+        self._adaptive_splitters.append(splitter)
         layout.addWidget(splitter, stretch=1)
 
         self._sync_discovery_param_visibility()
@@ -1261,15 +1424,21 @@ class MainWindow(QMainWindow):
             self.start_analysis(path)
 
     def rerun_current_file(self) -> None:
-        if self.bundle and os.path.isfile(self.bundle.file_path):
-            self.start_analysis(self.bundle.file_path)
+        if self.bundle is not None:
+            self.start_analysis(self.bundle.file_path, preserve_settings=True)
 
-    def start_analysis(self, file_path: str) -> None:
+    @Slot()
+    def reset_filters(self) -> None:
+        if self.bundle is not None and self.worker is None and not self._closing:
+            self.populate_from_bundle(self.bundle)
+
+    def start_analysis(self, file_path: str, *, preserve_settings: bool = False) -> None:
         if self._closing or self.worker is not None:
             return
 
         self.status_lbl.setText(f"Loading {os.path.basename(file_path)}…")
         self.progress_bar.setValue(5)
+        self._preserve_settings_on_import = preserve_settings
 
         self.worker = AnalysisWorker(file_path, self)
         self.worker.progress.connect(self._on_worker_progress, Qt.QueuedConnection)
@@ -1294,6 +1463,8 @@ class MainWindow(QMainWindow):
         bundle = worker.bundle
         error = worker.error
         file_name = os.path.basename(worker.file_path)
+        preserve_settings = self._preserve_settings_on_import
+        self._preserve_settings_on_import = False
         worker.bundle = None
         worker.deleteLater()
 
@@ -1308,7 +1479,10 @@ class MainWindow(QMainWindow):
             self._start_pending_filter()
             QMessageBox.critical(self, "XES Import Error", error)
         elif bundle is not None:
-            self.populate_from_bundle(bundle)
+            if preserve_settings:
+                self.populate_from_bundle(bundle, preserve_settings=True)
+            else:
+                self.populate_from_bundle(bundle)
         else:
             self._update_job_actions()
 
@@ -1318,6 +1492,7 @@ class MainWindow(QMainWindow):
         self.open_btn.setEnabled(can_open)
         self.open_act.setEnabled(can_open)
         self.rerun_btn.setEnabled(has_dataset)
+        self.reset_filters_btn.setEnabled(has_dataset)
         self.export_summary_btn.setEnabled(has_dataset)
         self.export_all_act.setEnabled(has_dataset)
         current_discovery_running = (
@@ -1330,6 +1505,7 @@ class MainWindow(QMainWindow):
         for tab, (button, label) in self._filter_buttons.items():
             button.setEnabled(has_dataset)
             button.setText("Applying…" if tab in self._filter_requests else label)
+            self._update_filter_status(tab)
         self.out_pin_btn.setEnabled(
             has_dataset and self.current_outcome_result is not None
             and "outcome" not in self._filter_requests
@@ -1418,12 +1594,7 @@ class MainWindow(QMainWindow):
         if current:
             self._filter_requests.pop(tab)
             if result is not None:
-                if tab == "outcome":
-                    self._show_outcome_filter(result)
-                elif tab == "rework":
-                    self._show_rework_filter(result)
-                else:
-                    self._show_sequence_filter(result)
+                self._publish_filter_result(tab, request.parameters, result)
         self._start_pending_filter()
         self._update_job_actions()
         if current and error is not None:
@@ -1432,14 +1603,23 @@ class MainWindow(QMainWindow):
     # ------------------------------------------------------------------
     # Dynamic Population & Interactive Filter Execution
     # ------------------------------------------------------------------
-    def populate_from_bundle(self, bundle: AnalysisBundle) -> None:
+    def populate_from_bundle(self, bundle: AnalysisBundle, *, preserve_settings: bool = False) -> None:
         """Populate dynamic dropdowns and initial views from an AnalysisBundle."""
+        settings = self._capture_view_settings() if preserve_settings and self.bundle else None
         self._dataset_generation += 1
         self._invalidate_discovery_request()
         self._invalidate_all_filters()
+        self._applied_filter_settings.clear()
         if self.bundle is not None:
             self._clear_filter_results()
+        if bundle is not self.bundle:
+            self._duration_defaults = bundle.fast_slow
+            self._duration_histogram = bundle.duration_histogram
+            self._threshold_line = None
+            self.fs_fig.clear()
         self.bundle = bundle
+        if self._duration_defaults is not None:
+            bundle.fast_slow = self._duration_defaults
         self._displayed_case_id = None
         self._case_index = (
             bundle.case_offsets if bundle.case_offsets is not None
@@ -1507,6 +1687,7 @@ class MainWindow(QMainWindow):
         )
         self._set_combo_if_exists(self.seq_first_combo, "O_Cancelled")
         self._set_combo_if_exists(self.seq_second_combo, "O_Accepted")
+        self._restore_view_settings(settings)
 
         # Tab 1: Overview
         lc_str = ", ".join(lifecycles) if lifecycles else "None"
@@ -1554,29 +1735,31 @@ class MainWindow(QMainWindow):
 
         # Tab 2: Activity & Endpoint Filter
         self.reset_outcome_comparison()
-        self.apply_outcome_filter()
+        applied = settings.applied_filters if settings else {}
+        self.apply_outcome_filter(applied.get("outcome"))
 
         # Tab 3: Rework & Resource Filter
-        self.apply_rework_filter()
+        self.apply_rework_filter(applied.get("rework"))
 
         # Tab 4: Sequence & Follower Filter
-        self.apply_sequence_filter()
+        self.apply_sequence_filter(applied.get("sequence"))
 
         # Tab 5: Duration & Bottlenecks
         self._duration_pending = True
+        self._recalculate_fast_slow(applied.get("duration") or (bundle.fast_slow["threshold_days"],))
 
         # Tab 6: Case Explorer
-        self.explorer_cases_table.set_dataframe(bundle.case_stats)
-        if not bundle.case_stats.empty:
-            first_cid = str(bundle.case_stats.iloc[0]["case_id"])
-            self._load_case_trace(first_cid)
-        else:
-            self.explorer_trace_table.set_dataframe(pd.DataFrame())
-            self.explorer_case_header.setText("<b>Selected Case:</b> None")
+        with QSignalBlocker(self.explorer_cases_table.table.selectionModel()):
+            self.explorer_cases_table.set_dataframe(bundle.case_stats)
+        case_id = settings.selected_case if settings else None
+        if case_id is None or case_id not in self._case_details.index or not self._select_explorer_case(case_id):
+            self._ensure_explorer_selection()
 
         # Populate the chart and start mining when their tabs are viewed.
         self._applied_discovery = None
+        self._last_discovery_parameters = None
         self._initial_discovery_pending = True
+        self._initial_discovery_parameters = settings.discovery if settings else None
         self._apply_discovery_result(
             DiscoveryResult(algorithm="", nodes=[], edges=[], table_df=pd.DataFrame())
         )
@@ -1599,7 +1782,102 @@ class MainWindow(QMainWindow):
             self._populate_fast_slow(self.bundle.fast_slow)
             self._duration_pending = False
         elif tab is self.discovery_tab and self._initial_discovery_pending:
-            self.run_discovery_async()
+            self.run_discovery_async(self._initial_discovery_parameters)
+
+    def _capture_view_settings(self) -> ViewSettings:
+        return ViewSettings(
+            combo_text=tuple(combo.currentText() for combo in self._view_combos),
+            spin_values=tuple(spin.value() for spin in self._spin_defaults),
+            exclude_empty_resources=self.rw_exclude_empty_chk.isChecked(),
+            searches=tuple(table.search_input.text() for table in self._search_tables),
+            selected_case=self._displayed_case_id,
+            applied_filters=self._applied_filter_settings.copy(),
+            discovery=self._last_discovery_parameters,
+        )
+
+    def _restore_view_settings(self, settings: Optional[ViewSettings]) -> None:
+        if settings:
+            for combo, value in zip(self._view_combos, settings.combo_text):
+                if not value:
+                    continue
+                index = combo.findText(value, Qt.MatchExactly)
+                if index < 0:
+                    # Keep the requested value visible when the refreshed log no longer contains it.
+                    combo.addItem(value)
+                    index = combo.count() - 1
+                combo.setCurrentIndex(index)
+            for spin, value in zip(self._spin_defaults, settings.spin_values):
+                spin.setValue(value)
+            self.rw_exclude_empty_chk.setChecked(settings.exclude_empty_resources)
+        else:
+            for combo, index in self._static_combo_defaults.items():
+                combo.setCurrentIndex(index)
+            for spin, value in self._spin_defaults.items():
+                spin.setValue(value)
+            self.rw_exclude_empty_chk.setChecked(True)
+        searches = settings.searches if settings else ("",) * len(self._search_tables)
+        cases = self.explorer_cases_table
+        with QSignalBlocker(cases), QSignalBlocker(cases.table.selectionModel()):
+            for table, text in zip(self._search_tables, searches):
+                table.set_search(text)
+
+    def _add_filter_status(self, layout: QVBoxLayout, tab: str) -> None:
+        label = QLabel()
+        label.setWordWrap(True)
+        label.setTextFormat(Qt.PlainText)
+        self._filter_status_labels[tab] = label
+        layout.addWidget(label)
+
+    def _filter_parameters(self, tab: str) -> tuple[Any, ...]:
+        if tab == "outcome":
+            return (
+                self.out_activity_combo.currentText(),
+                self.out_mode_combo.currentData() or "contains",
+                self.out_lifecycle_combo.currentText() or "All",
+            )
+        if tab == "rework":
+            return (
+                self.rw_activity_combo.currentText(), self.rw_lifecycle_combo.currentText() or "complete",
+                self.rw_min_spin.value(), bool(self.rw_scope_combo.currentData()),
+                self.rw_exclude_empty_chk.isChecked(),
+            )
+        if tab == "sequence":
+            return (
+                self.seq_first_combo.currentText(), self.seq_second_combo.currentText(),
+                self.seq_rel_combo.currentData() or "eventually_follows",
+                self.seq_lifecycle_combo.currentText() or "All",
+            )
+        return (self.threshold_spin.value(),)
+
+    def _update_filter_status(self, tab: str) -> None:
+        applied = self._applied_filter_settings.get(tab)
+        if self.bundle is None:
+            message = "Open an XES event log to see results."
+        elif applied is None:
+            message = "No applied result yet."
+        elif tab == "duration":
+            message = f"Applied threshold {applied[0]:g} days."
+        else:
+            message = "Showing applied results."
+        if tab in self._filter_requests:
+            message += " Calculating…"
+        elif applied is not None and applied != self._filter_parameters(tab):
+            message += " Settings edited. Apply to update."
+        self._filter_status_labels[tab].setText(message)
+
+    def _publish_filter_result(
+        self, tab: str, parameters: tuple[Any, ...], result: Dict[str, Any]
+    ) -> None:
+        self._applied_filter_settings[tab] = parameters
+        if tab == "outcome":
+            self._show_outcome_filter(result)
+        elif tab == "rework":
+            self._show_rework_filter(result)
+        elif tab == "sequence":
+            self._show_sequence_filter(result)
+        else:
+            self._apply_duration_result(result)
+        self._update_filter_status(tab)
 
     def _clear_filter_results(self) -> None:
         self.current_outcome_result = None
@@ -1628,14 +1906,13 @@ class MainWindow(QMainWindow):
     # ------------------------------------------------------------------
     # Tab 2 Handlers (Activity & Endpoint Filter)
     # ------------------------------------------------------------------
-    def apply_outcome_filter(self) -> None:
+    @Slot()
+    def apply_outcome_filter(self, parameters: Optional[tuple[Any, ...]] = None) -> None:
         if self.bundle is None or self.worker is not None or self._closing:
             return
-        act = self.out_activity_combo.currentText()
+        act, mode, lc = parameters or self._filter_parameters("outcome")
         if not act:
             return
-        mode = self.out_mode_combo.currentData() or "contains"
-        lc = self.out_lifecycle_combo.currentText() or "All"
 
         outcome = self.bundle.ex_11_7
         presets = outcome.get("outcome_filters", (outcome.get("accepted_filter"),))
@@ -1647,7 +1924,7 @@ class MainWindow(QMainWindow):
         ), None)
         if preset is not None:
             self._invalidate_filter("outcome")
-            self._show_outcome_filter(preset)
+            self._publish_filter_result("outcome", (act, mode, lc), preset)
             self._update_job_actions()
         else:
             self._queue_filter("outcome", (act, mode, lc), filter_by_activity_rule)
@@ -1709,16 +1986,13 @@ class MainWindow(QMainWindow):
             and bool(self.rw_scope_combo.currentData())
         )
 
-    def apply_rework_filter(self) -> None:
+    @Slot()
+    def apply_rework_filter(self, parameters: Optional[tuple[Any, ...]] = None) -> None:
         if self.bundle is None or self.worker is not None or self._closing:
             return
-        act = self.rw_activity_combo.currentText()
+        act, lc, min_cnt, same_res, excl_empty = parameters or self._filter_parameters("rework")
         if not act:
             return
-        lc = self.rw_lifecycle_combo.currentText() or "complete"
-        min_cnt = int(self.rw_min_spin.value())
-        same_res = bool(self.rw_scope_combo.currentData())
-        excl_empty = bool(self.rw_exclude_empty_chk.isChecked())
 
         preset = self.bundle.ex_11_18 if same_res else self.bundle.ex_11_15
         if (
@@ -1735,7 +2009,7 @@ class MainWindow(QMainWindow):
                 "complete_timestamps": "timestamps",
             })
             self._invalidate_filter("rework")
-            self._show_rework_filter({
+            self._publish_filter_result("rework", (act, lc, min_cnt, same_res, excl_empty), {
                 **preset, "cases_table": cases_table, "activity": act, "lifecycle": lc
             })
         else:
@@ -1808,15 +2082,13 @@ class MainWindow(QMainWindow):
         self.seq_second_combo.setCurrentIndex(a)
         self.apply_sequence_filter()
 
-    def apply_sequence_filter(self) -> None:
+    @Slot()
+    def apply_sequence_filter(self, parameters: Optional[tuple[Any, ...]] = None) -> None:
         if self.bundle is None or self.worker is not None or self._closing:
             return
-        act_a = self.seq_first_combo.currentText()
-        act_b = self.seq_second_combo.currentText()
+        act_a, act_b, rel, lc = parameters or self._filter_parameters("sequence")
         if not act_a or not act_b:
             return
-        rel = self.seq_rel_combo.currentData() or "eventually_follows"
-        lc = self.seq_lifecycle_combo.currentText() or "All"
 
         preset = self.bundle.ex_11_22
         if (act_a, act_b, rel, lc) == (
@@ -1824,7 +2096,7 @@ class MainWindow(QMainWindow):
             preset["relation"], preset["lifecycle"],
         ):
             self._invalidate_filter("sequence")
-            self._show_sequence_filter(preset)
+            self._publish_filter_result("sequence", (act_a, act_b, rel, lc), preset)
         else:
             self._queue_filter(
                 "sequence", (act_a, act_b, rel, lc), filter_sequence_relation
@@ -1851,26 +2123,37 @@ class MainWindow(QMainWindow):
     # ------------------------------------------------------------------
     # Tab 5 Handlers (Duration & Bottlenecks)
     # ------------------------------------------------------------------
-    def _recalculate_fast_slow(self) -> None:
-        if not self.bundle:
+    @Slot()
+    def _recalculate_fast_slow(self, parameters: Optional[tuple[Any, ...]] = None) -> None:
+        if self.bundle is None or self.worker is not None or self._closing:
             return
-        thresh = float(self.threshold_spin.value())
-        fs = analyze_fast_slow(
-            self.bundle.df, self.bundle.case_stats, threshold_days=thresh
-        )
+        (thresh,) = parameters or self._filter_parameters("duration")
+        if thresh == self.bundle.fast_slow["threshold_days"]:
+            self._invalidate_filter("duration")
+            self._publish_filter_result("duration", (thresh,), self.bundle.fast_slow)
+        elif self._duration_defaults is not None and thresh == self._duration_defaults["threshold_days"]:
+            self._invalidate_filter("duration")
+            self._publish_filter_result("duration", (thresh,), self._duration_defaults)
+        else:
+            self._queue_filter("duration", (thresh,), analyze_fast_slow)
+
+    def _apply_duration_result(self, fs: Dict[str, Any]) -> None:
+        assert self.bundle is not None
         self.bundle.fast_slow = fs
-        self._populate_fast_slow(fs)
-        self._duration_pending = False
+        self._duration_pending = self.tabs.currentWidget() is not self.duration_tab
+        if not self._duration_pending:
+            self._populate_fast_slow(fs)
 
     def _populate_fast_slow(self, fs: dict) -> None:
         thresh = fs["threshold_days"]
+        threshold_text = f"{thresh:.2f}".rstrip("0").rstrip(".")
         self.cfs_fast.set_metrics(
             f"{fs['fast_count']:,} ({fs['fast_pct']:.1f}%)",
-            f"< {thresh:.1f} days | Mean: {fs['fast_mean_days']:.1f} d",
+            f"< {threshold_text} days | Mean: {fs['fast_mean_days']:.1f} d",
         )
         self.cfs_slow.set_metrics(
             f"{fs['slow_count']:,} ({fs['slow_pct']:.1f}%)",
-            f"≥ {thresh:.1f} days | Mean: {fs['slow_mean_days']:.1f} d",
+            f"≥ {threshold_text} days | Mean: {fs['slow_mean_days']:.1f} d",
         )
         self.cfs_slow_max.set_metrics(
             f"Max {fs['slow_max_days']:.1f} days",
@@ -1883,93 +2166,119 @@ class MainWindow(QMainWindow):
         self.fs_comp_table.set_dataframe(fs["comparison_table"])
         self.fs_slow_cases_table.set_dataframe(fs["slow_cases_table"])
 
-        self.fs_fig.clear()
-        if self.bundle and not self.bundle.case_stats.empty:
-            ax1 = self.fs_fig.add_subplot(211)
-            ax2 = self.fs_fig.add_subplot(212)
+        if self.bundle is not None and not self.bundle.case_stats.empty:
+            if self._threshold_line is None:
+                self._build_duration_chart(thresh)
+            self._threshold_line.set_xdata([thresh, thresh])
+            self._threshold_legend.set_text(f"Threshold = {threshold_text}d")
+            _, edges = self._duration_histogram
+            lo, hi = min(edges[0], thresh), max(edges[-1], thresh)
+            pad = (hi - lo) * 0.05
+            self._duration_axis.set_xlim(lo - pad, hi + pad)
 
-            durations = self.bundle.case_stats["duration_days"]
-            ax1.set_facecolor("#0f172a")
-            ax1.hist(
-                durations, bins=50, color="#38bdf8", edgecolor="#0f172a", alpha=0.85
-            )
-            ax1.axvline(
-                thresh,
-                color="#ef4444",
-                linestyle="--",
-                linewidth=2,
-                label=f"Threshold = {thresh:.0f}d",
-            )
-            ax1.set_yscale("log")
-            ax1.set_title(
-                "Case Duration Distribution (Log Scale) & Fast/Slow Split",
-                color="#f8fafc",
-                fontsize=10,
-            )
-            ax1.set_xlabel("Case Cycle Time (Days)", color="#cbd5e1", fontsize=9)
-            ax1.set_ylabel("Cases (log)", color="#cbd5e1", fontsize=9)
-            ax1.tick_params(colors="#cbd5e1", labelsize=8)
-            ax1.legend(
-                facecolor="#1e293b",
-                edgecolor="#334155",
-                labelcolor="#f8fafc",
-                fontsize=8,
-            )
+            comparison = fs["comparison_table"].head(6).iloc[::-1]
+            for column, bars in self._prevalence_bars.items():
+                values = comparison[column].tolist()
+                for index, bar in enumerate(bars):
+                    visible = index < len(values)
+                    bar.set_visible(visible)
+                    if visible:
+                        bar.set_width(values[index])
+            labels = [
+                activity if len(activity) <= 25 else f"{activity[:24]}…"
+                for activity in comparison["activity"]
+            ]
+            self._prevalence_axis.set_yticks(range(len(comparison)), labels)
+            self._prevalence_axis.set_ylim(-0.55, max(0.55, len(comparison) - 0.45))
+        self.fs_canvas.draw_idle()
 
-            comp_df = fs["comparison_table"].head(6).iloc[::-1]
-            ax2.set_facecolor("#0f172a")
-            y_pos = range(len(comp_df))
-            ax2.barh(
-                [y + 0.18 for y in y_pos],
-                comp_df["slow_case_pct"],
-                height=0.35,
-                color="#f97316",
-                label="Slow Cases (%)",
-            )
-            ax2.barh(
-                [y - 0.18 for y in y_pos],
-                comp_df["fast_case_pct"],
-                height=0.35,
-                color="#38bdf8",
-                label="Fast Cases (%)",
-            )
-            ax2.set_yticks(list(y_pos))
-            ax2.set_yticklabels(
-                comp_df["activity"].tolist(), color="#cbd5e1", fontsize=8
-            )
-            ax2.set_xlabel(
-                "% of Cases Containing Activity", color="#cbd5e1", fontsize=9
-            )
-            ax2.set_title(
-                "Top Activities More Frequent in Slow Cases",
-                color="#f8fafc",
-                fontsize=10,
-            )
-            ax2.tick_params(colors="#cbd5e1", labelsize=8)
-            ax2.legend(
-                facecolor="#1e293b",
-                edgecolor="#334155",
-                labelcolor="#f8fafc",
-                fontsize=8,
-            )
+    def _build_duration_chart(self, thresh: float) -> None:
+        if self._duration_histogram is None:
+            assert self.bundle is not None
+            self._duration_histogram = np.histogram(self.bundle.case_stats["duration_days"], bins=50)
+        counts, edges = self._duration_histogram
+        self._duration_axis = self.fs_fig.add_subplot(211)
+        self._prevalence_axis = self.fs_fig.add_subplot(212)
+        self.fs_fig.subplots_adjust(left=0.29, right=0.96, top=0.92, bottom=0.11, hspace=0.57)
+        for axis in (self._duration_axis, self._prevalence_axis):
+            axis.set_facecolor("#0f172a")
+            axis.tick_params(colors="#cbd5e1", labelsize=8)
 
-            self.fs_fig.tight_layout()
-        self.fs_canvas.draw()
+        self._duration_axis.stairs(counts, edges, fill=True, color="#38bdf8", alpha=0.85)
+        self._threshold_line = self._duration_axis.axvline(
+            thresh, color="#ef4444", linestyle="--", linewidth=2, label="Threshold"
+        )
+        self._duration_axis.set_yscale("log")
+        self._duration_axis.set_title("Case Duration Distribution", color="#f8fafc", fontsize=10)
+        self._duration_axis.set_xlabel("Case Cycle Time (Days)", color="#cbd5e1", fontsize=9)
+        self._duration_axis.set_ylabel("Cases (log)", color="#cbd5e1", fontsize=9)
+        legend_style = dict(facecolor="#1e293b", edgecolor="#334155", labelcolor="#f8fafc", fontsize=8)
+        self._threshold_legend = self._duration_axis.legend(**legend_style).get_texts()[0]
+
+        self._prevalence_bars = {
+            "slow_case_pct": self._prevalence_axis.barh(
+                [i + 0.18 for i in range(6)], [0] * 6,
+                height=0.35, color="#f97316", label="Slow Cases (%)",
+            ),
+            "fast_case_pct": self._prevalence_axis.barh(
+                [i - 0.18 for i in range(6)], [0] * 6,
+                height=0.35, color="#38bdf8", label="Fast Cases (%)",
+            ),
+        }
+        self._prevalence_axis.set_xlim(0, 100)
+        self._prevalence_axis.set_title(
+            "Top Activities More Frequent in Slow Cases", color="#f8fafc", fontsize=10
+        )
+        self._prevalence_axis.set_xlabel("% of Cases Containing Activity", color="#cbd5e1", fontsize=9)
+        self._prevalence_axis.legend(**legend_style)
 
     # ------------------------------------------------------------------
     # Tab 6 Handlers (Case Explorer)
     # ------------------------------------------------------------------
     def open_case_in_explorer(self, case_id: str) -> None:
-        if not self.bundle or not case_id:
+        if self.bundle is None or case_id not in self._case_details.index:
             return
         self.tabs.setCurrentIndex(5)
-        self.explorer_cases_table.search_input.setText(case_id)
-        self._load_case_trace(case_id)
+        self._select_explorer_case(case_id, reveal=True)
+        self.explorer_cases_table.table.setFocus()
+
+    def _select_explorer_case(self, case_id: str, *, reveal: bool = False) -> bool:
+        cases = self.explorer_cases_table
+        row = int(self._case_details.index.get_loc(case_id))
+        source_index = cases.model.index(row, 0)
+        with QSignalBlocker(cases), QSignalBlocker(cases.table.selectionModel()):
+            cases.apply_search()
+            index = cases.proxy.mapFromSource(source_index)
+            if not index.isValid() and reveal:
+                cases.set_search("")
+                index = cases.proxy.mapFromSource(source_index)
+            if not index.isValid():
+                return False
+            cases.table.selectRow(index.row())
+            cases.table.scrollTo(index)
+        self._on_explorer_case_selection_changed()
+        return True
+
+    def _ensure_explorer_selection(self) -> None:
+        cases = self.explorer_cases_table
+        if cases.get_selected_case_id(allow_first=False) is None and cases.proxy.rowCount():
+            cases.table.selectRow(0)
+        self._on_explorer_case_selection_changed()
 
     def _on_explorer_case_selection_changed(self) -> None:
-        cid = self.explorer_cases_table.get_selected_case_id()
+        cid = self.explorer_cases_table.get_selected_case_id(allow_first=False)
         if cid:
             self._load_case_trace(cid)
+        else:
+            self._displayed_case_id = None
+            if self.explorer_trace_table.model.rowCount():
+                self.explorer_trace_table.set_dataframe(pd.DataFrame())
+            message = "Select a case to view its trace."
+            if self.bundle is None:
+                message = "Open an XES event log to view cases."
+            elif not self.explorer_cases_table.proxy.rowCount():
+                message = "No cases match the search." if self.explorer_cases_table.search_input.text() else "No cases available."
+            self.explorer_case_header.setText(message)
 
     def _on_explorer_highlight_changed(self) -> None:
         highlights = self._get_active_highlight_set()
@@ -2030,12 +2339,9 @@ class MainWindow(QMainWindow):
         show_dep = algo == "heuristics"
         show_noise = algo in ("inductive_petri", "inductive_tree")
 
-        self.disc_min_freq_lbl.setVisible(show_freq)
-        self.disc_min_freq_spin.setVisible(show_freq)
-        self.disc_dep_lbl.setVisible(show_dep)
-        self.disc_dep_spin.setVisible(show_dep)
-        self.disc_noise_lbl.setVisible(show_noise)
-        self.disc_noise_spin.setVisible(show_noise)
+        self.disc_min_freq_group.setVisible(show_freq)
+        self.disc_dep_group.setVisible(show_dep)
+        self.disc_noise_group.setVisible(show_noise)
 
     def _get_discovery_params(self) -> DiscoveryParameters:
         return DiscoveryParameters(
@@ -2087,7 +2393,7 @@ class MainWindow(QMainWindow):
         self.disc_status_lbl.setText(message)
 
     @Slot()
-    def run_discovery_async(self) -> None:
+    def run_discovery_async(self, parameters: Optional[DiscoveryParameters] = None) -> None:
         if self.bundle is None or self._closing or self.worker is not None:
             return
         if self._pending_discovery is not None or (
@@ -2097,12 +2403,13 @@ class MainWindow(QMainWindow):
             return
 
         self._initial_discovery_pending = False
+        self._initial_discovery_parameters = None
         self._discovery_request_id += 1
         self._pending_discovery = DiscoveryRequest(
             self._dataset_generation,
             self._discovery_request_id,
             self.bundle.file_path,
-            self._get_discovery_params(),
+            parameters or self._get_discovery_params(),
         )
         if self.discovery_worker is not None:
             self._set_discovery_status("Waiting for the previous discovery job to finish…")
@@ -2145,10 +2452,13 @@ class MainWindow(QMainWindow):
                 self._set_discovery_status(f"Discovery failed: {error}")
             elif result is not None:
                 self._apply_discovery_result(result)
+                self._last_discovery_parameters = worker.request.parameters
                 self._applied_discovery = worker.request if result.nodes else None
                 detail = result.notice
                 if not result.nodes:
                     detail = f"No model for this selection. {detail}".strip()
+                elif worker.request.parameters != self._get_discovery_params():
+                    detail = f"{detail} Settings edited. Select Discover to apply them.".strip()
                 self._set_discovery_status(detail)
         self._start_pending_discovery()
         self._update_job_actions()
@@ -2161,17 +2471,25 @@ class MainWindow(QMainWindow):
                 title, val, sub = DISCOVERY_KPI_TITLES[index], "-", ""
             card.title_lbl.setText(title.upper())
             card.set_metrics(val, sub)
-        self.disc_graph_view.render_discovery(res)
         self.disc_table.set_dataframe(res.table_df)
-        self.disc_inspect_lbl.setText(
+        self._graph_summary = (
             (
                 f"{len(res.nodes):,} nodes · {len(res.edges):,} edges"
-                " — Scroll to zoom · Drag nodes · Click to inspect"
+                " · Drag or scroll · Keyboard N/P inspect, +/− zoom, 0 fit"
             )
             if res.nodes else ""
         )
+        self.disc_graph_view.render_discovery(res)
+
+    @Slot(bool)
+    def _on_graph_build_state(self, building: bool) -> None:
+        self.disc_fit_btn.setEnabled(not building)
+        self.disc_export_btn.setEnabled(not building)
+        self.disc_inspect_lbl.setText("Building process graph…" if building else self._graph_summary)
 
     def _export_discovery_png(self) -> None:
+        if self.disc_graph_view.is_building:
+            return
         path, _ = QFileDialog.getSaveFileName(
             self,
             "Export Process Model PNG",
