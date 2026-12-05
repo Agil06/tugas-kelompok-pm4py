@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import os
 import sys
+from multiprocessing import freeze_support
 
 from bpic17_app import APP_TITLE
 
@@ -36,4 +37,5 @@ def main() -> int:
 
 
 if __name__ == "__main__":
+    freeze_support()
     sys.exit(main())

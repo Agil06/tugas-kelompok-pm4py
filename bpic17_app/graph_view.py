@@ -88,7 +88,10 @@ class DraggableNodeItem(QGraphicsItem):
         )
         self.setToolTip(node.detail or node.label)
 
-        if node.kind in ("start", "end", "place"):
+        if node.initial_tokens or node.final_tokens:
+            size = max(62.0, 23.0 + 7.0 * len(str(max(node.initial_tokens, node.final_tokens))))
+            self._w, self._h = size, size
+        elif node.kind in ("start", "end", "place"):
             self._w, self._h = 44.0, 44.0
         elif node.kind == "tau":
             self._w, self._h = 34.0, 34.0
@@ -114,6 +117,21 @@ class DraggableNodeItem(QGraphicsItem):
         selected = self.isSelected()
         colors = _graph_colors(self)
         kind = self.node.kind
+
+        if self.node.initial_tokens or self.node.final_tokens:
+            painter.setBrush(QBrush(QColor(colors["elevated"])))
+            painter.setPen(QPen(QColor(colors["info"] if selected else colors["secondary"]), 2))
+            painter.drawEllipse(rect)
+            painter.setFont(QFont("Segoe UI", 9, QFont.Bold))
+            for offset, prefix, count, token in (
+                (-10, "I", self.node.initial_tokens, "success"),
+                (10, "F", self.node.final_tokens, "danger"),
+            ):
+                if count:
+                    y = offset if self.node.initial_tokens and self.node.final_tokens else 0
+                    painter.setPen(QColor(colors[token]))
+                    painter.drawText(rect.translated(0, y), Qt.AlignCenter, f"{prefix}: {count}")
+            return
 
         if kind in ("start", "end", "place"):
             fill = (

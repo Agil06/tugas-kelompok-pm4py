@@ -5,10 +5,13 @@ from __future__ import annotations
 from collections import defaultdict
 from dataclasses import dataclass, field
 from math import isfinite
+from time import perf_counter
 from typing import Any, Dict, List, Optional, Set, Tuple
 
 import pandas as pd
 import pm4py
+
+from bpic17_app.evaluation import DiscoveredPetriNet
 
 from bpic17_app.analyzer import (
     LIFECYCLE_COLUMN,
@@ -32,6 +35,8 @@ class GraphNode:
     subtitle: str = ""
     heat: float = 0.0
     detail: str = ""
+    initial_tokens: int = 0
+    final_tokens: int = 0
 
 
 @dataclass
@@ -53,6 +58,7 @@ class DiscoveryResult:
     kpis: List[Tuple[str, str, str]] = field(default_factory=list)
     direction: str = "LR"
     notice: str = ""
+    petri_net: DiscoveredPetriNet | None = None
 
 
 def _activity_node_id(activity: str) -> str:
@@ -257,30 +263,22 @@ def _petri_net_to_graph(
     out_deg = defaultdict(int)
 
     for arc in net.arcs:
-        in_deg[arc.target.name] += 1
-        out_deg[arc.source.name] += 1
+        in_deg[arc.target] += 1
+        out_deg[arc.source] += 1
 
     table_rows = []
-    im_places = set(im.keys())
-    fm_places = set(fm.keys())
-
     for p in net.places:
         nid = f"p::{p.name}"
-        if p in im_places:
-            kind = "start"
-            lbl = "Start"
-        elif p in fm_places:
-            kind = "end"
-            lbl = "End"
-        else:
-            kind = "place"
-            lbl = ""
+        initial, final = int(im.get(p, 0)), int(fm.get(p, 0))
+        lbl = " / ".join(label for label, tokens in (("Initial", initial), ("Final", final)) if tokens)
         nodes.append(
             GraphNode(
                 id=nid,
                 label=lbl,
-                kind=kind,
-                detail=f"Place: {p.name} | in={in_deg[p.name]}, out={out_deg[p.name]}",
+                kind="place",
+                detail=f"Place: {p.name} | Initial tokens: {initial} | Final tokens: {final}",
+                initial_tokens=initial,
+                final_tokens=final,
             )
         )
         if include_element_rows:
@@ -289,8 +287,10 @@ def _petri_net_to_graph(
                     "element_type": "Place",
                     "name": p.name,
                     "label": lbl or p.name,
-                    "in_degree": in_deg[p.name],
-                    "out_degree": out_deg[p.name],
+                    "in_degree": in_deg[p],
+                    "out_degree": out_deg[p],
+                    "initial_tokens": initial,
+                    "final_tokens": final,
                 }
             )
 
@@ -307,7 +307,7 @@ def _petri_net_to_graph(
                 detail=(
                     f"Silent Transition (τ): {t.name}"
                     if is_tau
-                    else f"Transition: {lbl} | in={in_deg[t.name]}, out={out_deg[t.name]}"
+                    else f"Transition: {lbl} | in={in_deg[t]}, out={out_deg[t]}"
                 ),
             )
         )
@@ -317,21 +317,20 @@ def _petri_net_to_graph(
                     "element_type": "Silent Transition (tau)" if is_tau else "Transition",
                     "name": t.name,
                     "label": lbl,
-                    "in_degree": in_deg[t.name],
-                    "out_degree": out_deg[t.name],
+                    "in_degree": in_deg[t],
+                    "out_degree": out_deg[t],
                 }
             )
 
-    place_names = {p.name for p in net.places}
     for arc in net.arcs:
-        src_prefix = "p::" if arc.source.name in place_names else "t::"
-        tgt_prefix = "p::" if arc.target.name in place_names else "t::"
+        src_prefix = "p::" if arc.source in net.places else "t::"
+        tgt_prefix = "p::" if arc.target in net.places else "t::"
         edges.append(
             GraphEdge(
                 source=f"{src_prefix}{arc.source.name}",
                 target=f"{tgt_prefix}{arc.target.name}",
-                label="",
-                weight=1.0,
+                label=str(arc.weight) if arc.weight != 1 else "",
+                weight=float(arc.weight),
                 heat=0.25,
                 detail=f"{arc.source.name} → {arc.target.name}",
             )
@@ -549,11 +548,16 @@ def discover_process_model(
     # 2. Alpha Miner
     # ------------------------------------------------------------------
     if algorithm == "alpha":
-        net, im, fm = pm4py.discover_petri_net_alpha(sub_df)
+        # PM4Py's Alpha path adds a helper column. Keep the input's original
+        # schema for evaluation while sharing the unmodified event columns.
+        mining_log = sub_df.copy(deep=False)
+        started = perf_counter()
+        net, im, fm = pm4py.discover_petri_net_alpha(mining_log)
+        discovery_seconds = perf_counter() - started
         nodes, edges, _ = _petri_net_to_graph(net, im, fm)
 
         # Build footprint / causal relation table from directly-follows relation
-        freq_dfg, _, _ = pm4py.discover_dfg(sub_df)
+        freq_dfg, _, _ = pm4py.discover_dfg(mining_log)
         observed_pairs = sorted({
             (min(a, b), max(a, b)) for (a, b), count in freq_dfg.items()
             if a != b and count > 0
@@ -599,6 +603,10 @@ def discover_process_model(
             notice=(
                 "Alpha treats bidirectional pairs as parallel evidence. "
                 "Short loops can produce the same pattern."
+            ),
+            petri_net=DiscoveredPetriNet(
+                net, im, fm, sub_df, algorithm, lifecycle, top_k_variants, None,
+                kept_cases, len(sub_df), len(act_counts), pm4py.__version__, discovery_seconds,
             ),
         )
 
@@ -719,9 +727,12 @@ def discover_process_model(
     # 4. Inductive Miner (Petri Net)
     # ------------------------------------------------------------------
     if algorithm == "inductive_petri":
+        mining_log = sub_df.copy(deep=False)
+        started = perf_counter()
         net, im, fm = pm4py.discover_petri_net_inductive(
-            sub_df, noise_threshold=float(noise_threshold)
+            mining_log, noise_threshold=float(noise_threshold)
         )
+        discovery_seconds = perf_counter() - started
         nodes, edges, element_rows = _petri_net_to_graph(net, im, fm, include_element_rows=True)
         tau_cnt = sum(1 for t in net.transitions if t.label is None)
         vis_cnt = len(net.transitions) - tau_cnt
@@ -738,6 +749,10 @@ def discover_process_model(
             table_df=pd.DataFrame(element_rows),
             kpis=kpis,
             direction="LR",
+            petri_net=DiscoveredPetriNet(
+                net, im, fm, sub_df, algorithm, lifecycle, top_k_variants, noise_threshold,
+                kept_cases, len(sub_df), len(act_counts), pm4py.__version__, discovery_seconds,
+            ),
         )
 
     # ------------------------------------------------------------------

@@ -108,6 +108,24 @@ Impor dan analisis awal, perhitungan filter yang belum tersedia, discovery, sert
 - **Exact CSV** mempertahankan nilai teks untuk alat analisis. **Spreadsheet-protected CSV** menambahkan awalan literal `Text: ` pada teks yang menyerupai formula, termasuk judul kolom jika perlu. Nilai numerik tetap. Gunakan Exact CSV saat nilai teks asli dibutuhkan.
 - Ekspor CSV dari GUI menyertakan file pendamping `<nama-file>.csv.pm4py.json` jika nama file berakhiran `.csv`. File ini mencatat log sumber, cakupan, pengaturan yang diterapkan, dan hash SHA-256 CSV. **Export Summary (CSV)** memuat preset latihan dan hasil pemisahan durasi yang terakhir diterapkan. PNG menyimpan metadata model yang tampil dan memakai algoritma model tersebut untuk nama file awal.
 
+### Latihan BPIC17 dan evaluasi model Sepsis
+
+1. Buka BPIC17 lewat **Open XES File**. **Log Overview** menandai **11.7 A** (jumlah kasus) dan **11.7 B** (rata-rata durasi). Pilih **BPIC17 Exercise** di **Activity & Endpoint Filter** untuk **11.7 C–E**, di **Rework & Resource Filter** untuk **11.15–11.18**, atau di **Sequence & Follower Filter** untuk **11.22**. Preset menerapkan filter yang sama dengan kontrol manual. Pilih baris hasil dan gunakan **Inspect Case** untuk memeriksa bukti.
+2. Untuk Tahap 2, buka Sepsis Cases dan buka **Process Discovery & DFG**. Pilih **Alpha Miner**, klik **Full Log Baseline**, lalu **Discover**. Baseline memakai semua lifecycle dan varian. Ulangi dengan **Inductive Miner (Petri Net)**. Tombol baseline juga mengatur noise Inductive ke `0.0`. Pada Petri net, **I** menandai jumlah token awal dan **F** jumlah token akhir. Keduanya dapat muncul pada satu place dan ikut diekspor ke PNG.
+3. Setelah model tampil, klik **Evaluate Model**. Panel menampilkan hasil dari Petri net dan input discovery yang sama. Gunakan **Evaluation Results** untuk membuka atau menutup panel, serta **Export Evaluation CSV** untuk menyimpan hasil dan metadata. DFG, Heuristics, dan Process Tree tidak mendukung evaluasi Petri net.
+
+| Metrik | Makna dan fungsi PM4Py |
+| --- | --- |
+| Soundness | Kemampuan model menyelesaikan alur secara sah. `check_soundness` menghasilkan **Sound** atau **Not Sound** dan informasi diagnostik yang tersedia. |
+| Fitness | Seberapa baik log dapat diputar ulang pada model. Nilai dari `fitness_token_based_replay` adalah `log_fitness`. |
+| Precision | Seberapa jauh model membatasi perilaku tambahan. Menggunakan `precision_token_based_replay`. |
+| Generalization | Kemampuan model mengakomodasi perilaku serupa di luar sampel. Menggunakan `generalization_tbr`. |
+| Simplicity | Kesederhanaan struktur Petri net menurut ukuran bawaan `simplicity_petri_net`. |
+
+Setiap metrik memakai pengaturan bawaan PM4Py. Kegagalan dilaporkan sebagai **N/A** dengan alasan. Soundness dijalankan di proses terpisah dengan batas 60 detik karena graf keterjangkauan dapat tumbuh besar. Saat batas tercapai, empat metrik kualitas tetap dihitung. *Discovery time* mengukur pemanggilan miner saja, sedangkan *evaluation time* mengukur kelima pemeriksaan, termasuk waktu yang digunakan proses soundness. Impor, praproses sebelum pemanggilan miner, render, dan penulisan ekspor berada di luar pengukuran tersebut. Nama dataset, jumlah kasus/event/aktivitas, parameter, dan versi PM4Py tercatat di panel dan CSV evaluasi.
+
+Lihat [catatan revisi dan validasi proyek](PROJECT_VALIDATION.md) untuk pemetaan F01–F12 dan bukti pengujian.
+
 ### Menjalankan Pengujian Unit & Demo Log Sintetis (Edge Cases)
 1. **Pengujian otomatis via terminal:**
    ```powershell

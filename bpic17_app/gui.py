@@ -56,6 +56,7 @@ from PySide6.QtWidgets import (
     QMainWindow,
     QMenu,
     QMessageBox,
+    QPlainTextEdit,
     QProgressBar,
     QPushButton,
     QScrollArea,
@@ -86,6 +87,9 @@ from bpic17_app.analyzer import (
 )
 from bpic17_app.discovery import DiscoveryResult, discover_process_model
 from bpic17_app.exporting import export_dataframe_csv, export_summary_rows
+from bpic17_app.evaluation import (
+    DiscoveredPetriNet, EvaluationResult, METRIC_DESCRIPTIONS, bounded_soundness, evaluate_petri_net,
+)
 from bpic17_app.graph_view import ProcessGraphView, save_png_image
 
 
@@ -334,6 +338,21 @@ class DiscoveryWorker(QThread):
             self.error = str(exc)
         finally:
             self._df = None
+
+
+class EvaluationWorker(QThread):
+    def __init__(self, model: DiscoveredPetriNet, request: DiscoveryRequest, parent: QWidget) -> None:
+        super().__init__(parent)
+        self.model = model
+        self.request = request
+        self.result: EvaluationResult | None = None
+        self.error = ""
+
+    def run(self) -> None:
+        try:
+            self.result = evaluate_petri_net(self.model, soundness=bounded_soundness)
+        except Exception as error:
+            self.error = str(error)
 
 
 @dataclass(frozen=True)
@@ -1198,6 +1217,9 @@ class MainWindow(QMainWindow):
         self._discovery_request_id = 0
         self._pending_discovery: Optional[DiscoveryRequest] = None
         self._applied_discovery: Optional[DiscoveryRequest] = None
+        self._evaluation_model: DiscoveredPetriNet | None = None
+        self._evaluation_result: EvaluationResult | None = None
+        self.evaluation_worker: EvaluationWorker | None = None
         self._last_discovery_parameters: Optional[DiscoveryParameters] = None
         self._initial_discovery_pending = False
         self._initial_discovery_parameters: Optional[DiscoveryParameters] = None
@@ -1615,9 +1637,9 @@ class MainWindow(QMainWindow):
         layout.addWidget(self.validation_banner)
 
         cards_row = MetricLayout()
-        self.ov_card_cases = KpiCard("TOTAL CASES", "-", "Unique process instances")
+        self.ov_card_cases = KpiCard("11.7 A · Total cases", "-", "Unique process instances")
         self.ov_card_events = KpiCard("TOTAL EVENTS", "-", "Events across log")
-        self.ov_card_mean_ct = KpiCard("MEAN CYCLE TIME", "-", "Days (unfiltered traces)")
+        self.ov_card_mean_ct = KpiCard("11.7 B · Mean cycle time", "-", "Days (unfiltered traces)")
         self.ov_card_median_ct = KpiCard("MEDIAN / MAX DURATION", "-", "Days")
         self.ov_card_timerange = KpiCard("LOG TIME SPAN", "-", "First to last timestamp")
         for c in (
@@ -1682,6 +1704,11 @@ class MainWindow(QMainWindow):
         self.out_apply_btn.setProperty("primary", True)
         self.out_apply_btn.clicked.connect(self.apply_outcome_filter)
         flayout.addWidget(self.out_apply_btn)
+        self._add_exercise_picker(flayout, "outcome", (
+            ("11.7 C · Accepted cases", ("O_Accepted", "contains", "All")),
+            ("11.7 D · Refused cases", ("O_Refused", "contains", "All")),
+            ("11.7 E · Cancelled endpoint", ("O_Cancelled", "ends_with", "All")),
+        ))
 
         self.out_pin_btn = QPushButton("Pin to Comparison")
         self.out_pin_btn.setObjectName("SecondaryBtn")
@@ -1777,6 +1804,10 @@ class MainWindow(QMainWindow):
         self.rw_apply_btn.setProperty("primary", True)
         self.rw_apply_btn.clicked.connect(self.apply_rework_filter)
         flayout.addWidget(self.rw_apply_btn)
+        self._add_exercise_picker(flayout, "rework", (
+            ("11.15 · Repeated complete", ("W_Assess potential fraud", "complete", 2, False, True)),
+            ("11.18 · Same identified resource", ("W_Assess potential fraud", "complete", 2, True, True)),
+        ))
 
         layout.addWidget(fbar)
 
@@ -1860,6 +1891,9 @@ class MainWindow(QMainWindow):
         self.seq_apply_btn.setProperty("primary", True)
         self.seq_apply_btn.clicked.connect(self.apply_sequence_filter)
         flayout.addWidget(self.seq_apply_btn)
+        self._add_exercise_picker(flayout, "sequence", (
+            ("11.22 · Cancelled then accepted", ("O_Cancelled", "O_Accepted", "eventually_follows", "All")),
+        ))
 
         layout.addWidget(fbar)
 
@@ -2097,6 +2131,17 @@ class MainWindow(QMainWindow):
         self.disc_run_btn.setProperty("primary", True)
         self.disc_run_btn.clicked.connect(self.run_discovery_async)
         flayout.addWidget(self.disc_run_btn)
+        self.disc_baseline_btn = QPushButton("Full Log Baseline")
+        self.disc_baseline_btn.setToolTip("Use all lifecycle transitions and variants, with Inductive noise set to 0.")
+        self.disc_baseline_btn.clicked.connect(self._set_full_log_baseline)
+        flayout.addWidget(self.disc_baseline_btn)
+
+        self.evaluate_btn = QPushButton("Evaluate Model")
+        self.evaluate_btn.clicked.connect(self._evaluate_model)
+        flayout.addWidget(self.evaluate_btn)
+        self.evaluation_toggle = QPushButton("Evaluation Results")
+        self.evaluation_toggle.setCheckable(True)
+        flayout.addWidget(self.evaluation_toggle)
 
         self.disc_fit_btn = QPushButton("Fit View")
         self.disc_fit_btn.setObjectName("SecondaryBtn")
@@ -2120,6 +2165,28 @@ class MainWindow(QMainWindow):
         for c in self.disc_kpis:
             cards_row.addWidget(c)
         layout.addLayout(cards_row)
+
+        self.evaluation_panel = QFrame()
+        self.evaluation_panel.setObjectName("AnalysisPanel")
+        evaluation_layout = QVBoxLayout(self.evaluation_panel)
+        evaluation_layout.setContentsMargins(8, 8, 8, 8)
+        evaluation_layout.setSpacing(4)
+        metric_row = MetricLayout()
+        self.evaluation_cards = {name: KpiCard(name) for name in METRIC_DESCRIPTIONS}
+        for name, card in self.evaluation_cards.items():
+            card.setToolTip(METRIC_DESCRIPTIONS[name])
+            metric_row.addWidget(card)
+        evaluation_layout.addLayout(metric_row)
+        self.evaluation_details = QPlainTextEdit(readOnly=True)
+        self.evaluation_details.setAccessibleName("Model evaluation details")
+        self.evaluation_details.setMaximumHeight(82)
+        evaluation_layout.addWidget(self.evaluation_details)
+        self.evaluation_export_btn = QPushButton("Export Evaluation CSV")
+        self.evaluation_export_btn.clicked.connect(self._export_evaluation)
+        evaluation_layout.addWidget(self.evaluation_export_btn, alignment=Qt.AlignRight)
+        self.evaluation_toggle.toggled.connect(self.evaluation_panel.setVisible)
+        self.evaluation_panel.hide()
+        layout.addWidget(self.evaluation_panel)
 
         splitter = QSplitter(Qt.Horizontal)
         splitter.setHandleWidth(12)
@@ -2315,7 +2382,9 @@ class MainWindow(QMainWindow):
         )
         self.disc_run_btn.setEnabled(
             has_dataset and self._pending_discovery is None and not current_discovery_running
+            and self.evaluation_worker is None
         )
+        self._update_evaluation_actions(has_dataset, current_discovery_running)
         self.disc_fit_btn.setEnabled(has_dataset and self._has_displayed_model())
         for button in self._graph_zoom_buttons:
             button.setEnabled(has_dataset and self._has_displayed_model())
@@ -2361,7 +2430,7 @@ class MainWindow(QMainWindow):
 
     def _workers_idle(self) -> bool:
         return all(worker is None for worker in (
-            self.worker, self.discovery_worker, self.filter_worker, self.export_worker,
+            self.worker, self.discovery_worker, self.filter_worker, self.export_worker, self.evaluation_worker,
         ))
 
     def _invalidate_filter(self, tab: str) -> None:
@@ -2659,6 +2728,59 @@ class MainWindow(QMainWindow):
         label.setTextFormat(Qt.PlainText)
         self._filter_status_labels[tab] = label
         layout.addWidget(label)
+
+    def _add_exercise_picker(self, layout: QLayout, tab: str, presets: tuple) -> None:
+        picker = QComboBox()
+        picker.addItem("Choose an exercise")
+        for label, parameters in presets:
+            picker.addItem(label, parameters)
+        picker.activated.connect(lambda index: self._apply_exercise(tab, picker, index))
+        _add_labeled_control(layout, "BPIC17 Exercise", picker)
+
+    def _apply_exercise(self, tab: str, picker: QComboBox, index: int) -> None:
+        parameters = picker.itemData(index)
+        label = picker.itemText(index)
+        picker.setCurrentIndex(0)
+        if parameters is None:
+            return
+        if self.bundle is None or self.worker is not None:
+            QMessageBox.information(self, label, "Open an event log before running this exercise.")
+            return
+        if tab == "outcome":
+            activity, mode, lifecycle = parameters
+            activities = ((self.out_activity_combo, activity),)
+            controls = ((self.out_mode_combo, self.out_mode_combo.findData(mode)),
+                        (self.out_lifecycle_combo, self.out_lifecycle_combo.findText(lifecycle)))
+            apply = self.apply_outcome_filter
+        elif tab == "rework":
+            activity, lifecycle, count, same, exclude = parameters
+            validation = self.bundle.validation
+            if not any(value.casefold() == lifecycle for value in validation["lifecycle_values"]) or (
+                same and not validation["has_resource"]
+            ):
+                QMessageBox.information(self, label, "The log needs complete events and, for 11.18, identified resources.")
+                return
+            activities = ((self.rw_activity_combo, activity), (self.rw_lifecycle_combo, lifecycle))
+            controls = ((self.rw_scope_combo, self.rw_scope_combo.findData(same)),)
+            apply = self.apply_rework_filter
+        else:
+            first, second, relation, lifecycle = parameters
+            activities = ((self.seq_first_combo, first), (self.seq_second_combo, second))
+            controls = ((self.seq_rel_combo, self.seq_rel_combo.findData(relation)),
+                        (self.seq_lifecycle_combo, self.seq_lifecycle_combo.findText(lifecycle)))
+            apply = self.apply_sequence_filter
+        selections = [(combo, next((i for i in range(combo.count())
+                                    if combo.itemText(i).casefold() == text.casefold()), -1))
+                      for combo, text in activities]
+        if any(i < 0 for _, i in (*selections, *controls)):
+            QMessageBox.information(self, label, "The required activity or filter is unavailable for this log.")
+            return
+        for combo, i in (*selections, *controls):
+            combo.setCurrentIndex(i)
+        if tab == "rework":
+            self.rw_min_spin.setValue(count)
+            self.rw_exclude_empty_chk.setChecked(exclude)
+        apply()
 
     def _filter_parameters(self, tab: str) -> tuple[Any, ...]:
         if tab == "outcome":
@@ -3252,6 +3374,12 @@ class MainWindow(QMainWindow):
             float(self.disc_noise_spin.value()),
         )
 
+    @Slot()
+    def _set_full_log_baseline(self) -> None:
+        self.disc_lifecycle_combo.setCurrentText("All")
+        self.disc_variants_spin.setValue(0)
+        self.disc_noise_spin.setValue(0.0)
+
     def _invalidate_discovery_request(self) -> None:
         self._discovery_request_id += 1
         self._pending_discovery = None
@@ -3293,7 +3421,7 @@ class MainWindow(QMainWindow):
 
     @Slot()
     def run_discovery_async(self, parameters: Optional[DiscoveryParameters] = None) -> None:
-        if self.bundle is None or self._closing or self.worker is not None:
+        if self.bundle is None or self._closing or self.worker is not None or self.evaluation_worker is not None:
             return
         if self._pending_discovery is not None or (
             self.discovery_worker is not None
@@ -3321,6 +3449,7 @@ class MainWindow(QMainWindow):
             request is None
             or self.bundle is None
             or self.discovery_worker is not None
+            or self.evaluation_worker is not None
             or self.worker is not None
             or self._closing
         ):
@@ -3354,6 +3483,12 @@ class MainWindow(QMainWindow):
                 self._last_discovery_parameters = worker.request.parameters
                 self._applied_discovery = worker.request if result.nodes else None
                 detail = result.notice
+                if result.petri_net:
+                    model = result.petri_net
+                    detail = (
+                        f"{model.cases:,} cases · {model.events:,} events · {model.activities:,} activities"
+                        f" · Discovery {model.discovery_seconds:.3f} s · PM4Py {model.pm4py_version}\n{detail}"
+                    ).strip()
                 if not result.nodes:
                     detail = f"No model for this selection. {detail}".strip()
                 elif worker.request.parameters != self._get_discovery_params():
@@ -3363,6 +3498,12 @@ class MainWindow(QMainWindow):
         self._update_job_actions()
 
     def _apply_discovery_result(self, res: DiscoveryResult) -> None:
+        self._evaluation_model = res.petri_net
+        self._evaluation_result = None
+        self.evaluation_toggle.setChecked(False)
+        self.evaluation_details.clear()
+        for card in self.evaluation_cards.values():
+            card.set_metrics("-")
         for index, card in enumerate(self.disc_kpis):
             if index < len(res.kpis):
                 title, val, sub = res.kpis[index]
@@ -3382,6 +3523,8 @@ class MainWindow(QMainWindow):
             )
             if res.nodes else ""
         )
+        if res.petri_net and self._graph_summary:
+            self._graph_summary += " · I: initial tokens · F: final tokens"
         self.disc_graph_body.setCurrentWidget(self.disc_graph_view if res.nodes else self.disc_empty_state)
         self.disc_graph_view.render_discovery(res)
 
@@ -3399,6 +3542,85 @@ class MainWindow(QMainWindow):
             self.bundle is not None and self.worker is None and self.export_worker is None
             and not self._closing
         )
+
+    def _update_evaluation_actions(self, has_dataset: bool, discovery_running: bool) -> None:
+        compatible = has_dataset and self._evaluation_model is not None and self._applied_discovery is not None
+        self.evaluate_btn.setEnabled(
+            compatible and not discovery_running and self.evaluation_worker is None
+            and self._pending_discovery is None
+        )
+        self.evaluate_btn.setToolTip(
+            "Evaluate the displayed Petri net using its discovery input."
+            if compatible else "Discover an Alpha or Inductive Petri net to enable evaluation."
+        )
+        self.evaluation_toggle.setEnabled(compatible)
+        self.evaluation_export_btn.setEnabled(compatible and self._evaluation_result is not None and self._can_export())
+
+    @Slot()
+    def _evaluate_model(self) -> None:
+        model, request = self._evaluation_model, self._applied_discovery
+        if model is None or request is None or not self.evaluate_btn.isEnabled():
+            return
+        self._evaluation_result = None
+        self.evaluation_toggle.setChecked(True)
+        for card in self.evaluation_cards.values():
+            card.set_metrics("-")
+        self.evaluation_details.setPlainText("Evaluating the displayed Petri net…")
+        self.evaluation_worker = EvaluationWorker(model, request, self)
+        self.evaluation_worker.finished.connect(self._on_evaluation_stopped, Qt.QueuedConnection)
+        self.evaluation_worker.start()
+        self._update_job_actions()
+
+    @Slot()
+    def _on_evaluation_stopped(self) -> None:
+        worker = self.evaluation_worker
+        if worker is None or self.sender() is not worker:
+            return
+        self.evaluation_worker = None
+        worker.deleteLater()
+        if self._closing:
+            self._finish_close_if_idle()
+            return
+        if worker.model is self._evaluation_model and worker.request is self._applied_discovery:
+            self._evaluation_result = worker.result
+            if worker.result is None:
+                self.evaluation_details.setPlainText(f"Evaluation failed: {worker.error}")
+            else:
+                result = worker.result
+                details = [f"{key}: {value}" for key, value in self._evaluation_metadata(result).items()]
+                for name, metric in result.metrics.items():
+                    value = metric.status if metric.value is None else f"{metric.value:.10g}"
+                    note = "See diagnostics below" if metric.detail else METRIC_DESCRIPTIONS[name]
+                    self.evaluation_cards[name].set_metrics(value, note)
+                    if metric.detail:
+                        details.append(f"{name}: {metric.detail}")
+                self.evaluation_details.setPlainText("\n".join(details))
+        self._populate_visible_tab()
+        self._start_pending_discovery()
+        self._update_job_actions()
+
+    def _evaluation_metadata(self, result: EvaluationResult) -> dict:
+        model = result.model
+        return {
+            **self._model_export_settings(self._applied_discovery),
+            "dataset": Path(self._applied_discovery.file_path).name,
+            "cases": model.cases, "events": model.events, "activities": model.activities,
+            "pm4py_version": model.pm4py_version,
+            "discovery_seconds": model.discovery_seconds,
+            "evaluation_seconds": result.seconds,
+        }
+
+    @Slot()
+    def _export_evaluation(self) -> None:
+        result = self._evaluation_result
+        if result is None or not self._can_export():
+            return
+        metadata = self._evaluation_metadata(result)
+        rows = [{"metric": name, "status": metric.status, "value": metric.value, "diagnostic": metric.detail,
+                 **metadata} for name, metric in result.metrics.items()]
+        path, _ = QFileDialog.getSaveFileName(self, "Export Evaluation CSV", "model_evaluation.csv", "CSV (*.csv)")
+        if path and self._evaluation_result is result:
+            self._start_export(path, partial(export_dataframe_csv, pd.DataFrame(rows), path))
 
     def _has_displayed_model(self) -> bool:
         request = self._applied_discovery
