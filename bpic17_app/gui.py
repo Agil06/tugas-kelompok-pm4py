@@ -493,7 +493,9 @@ class MetricLayout(WrappingLayout):
         if not items or rect.width() <= 0:
             return 0
         gap = 12
-        columns = max(1, (rect.width() + gap) // (164 + gap))
+        # Support at least 1 card with minimum width; wrap when space runs out
+        min_card_w = 120
+        columns = max(1, (rect.width() + gap) // (min_card_w + gap))
         rows = (len(items) + columns - 1) // columns
         per_row, extra_rows = divmod(len(items), rows)
         start, y = 0, rect.y()
@@ -514,7 +516,11 @@ class MetricLayout(WrappingLayout):
         return y - rect.y() - gap
 
     def sizeHint(self) -> QSize:
-        return QSize(164, self.heightForWidth(max(720, self.geometry().width())))
+        # Use a reasonable minimum width based on card content; fall back to 200px
+        minimum_w = 200
+        # Height depends on available width via heightForWidth; use a generous default
+        return QSize(max(minimum_w, self.geometry().width() if self.geometry().isValid() else 200),
+                     self.heightForWidth(max(480, self.geometry().width() if self.geometry().isValid() else 480)))
 
 
 class FilterLayout(WrappingLayout):
@@ -2075,7 +2081,7 @@ class MainWindow(QMainWindow):
     def _build_tab_discovery(self) -> None:
         tab = QWidget()
         self.discovery_tab = tab
-        layout = QVBoxLayout(tab)
+        layout = self._scrollable_page_layout(tab)
         layout.setContentsMargins(0, 8, 0, 0)
         layout.setSpacing(12)
 
@@ -2171,19 +2177,32 @@ class MainWindow(QMainWindow):
         evaluation_layout = QVBoxLayout(self.evaluation_panel)
         evaluation_layout.setContentsMargins(8, 8, 8, 8)
         evaluation_layout.setSpacing(4)
+
+        # Header: export button on the right
+        header_layout = QHBoxLayout()
+        header_layout.setContentsMargins(0, 0, 0, 0)
+        header_layout.setSpacing(4)
+        self.evaluation_export_btn = QPushButton("Export Evaluation CSV")
+        self.evaluation_export_btn.clicked.connect(self._export_evaluation)
+        header_layout.addStretch(1)
+        header_layout.addWidget(self.evaluation_export_btn)
+
         metric_row = MetricLayout()
         self.evaluation_cards = {name: KpiCard(name) for name in METRIC_DESCRIPTIONS}
         for name, card in self.evaluation_cards.items():
             card.setToolTip(METRIC_DESCRIPTIONS[name])
             metric_row.addWidget(card)
+
+        evaluation_layout.addLayout(header_layout)
         evaluation_layout.addLayout(metric_row)
+
         self.evaluation_details = QPlainTextEdit(readOnly=True)
         self.evaluation_details.setAccessibleName("Model evaluation details")
-        self.evaluation_details.setMaximumHeight(82)
+        # Height: enough for ~2 lines of diagnostics + small margin
+        self.evaluation_details.setMaximumHeight(100)
+        self.evaluation_details.setMinimumHeight(44)
         evaluation_layout.addWidget(self.evaluation_details)
-        self.evaluation_export_btn = QPushButton("Export Evaluation CSV")
-        self.evaluation_export_btn.clicked.connect(self._export_evaluation)
-        evaluation_layout.addWidget(self.evaluation_export_btn, alignment=Qt.AlignRight)
+
         self.evaluation_toggle.toggled.connect(self.evaluation_panel.setVisible)
         self.evaluation_panel.hide()
         layout.addWidget(self.evaluation_panel)
