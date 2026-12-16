@@ -41,9 +41,11 @@ from PySide6.QtWidgets import (
     QAbstractItemView,
     QAbstractSpinBox,
     QApplication,
+    QBoxLayout,
     QCheckBox,
     QComboBox,
     QCommonStyle,
+    QDialog,
     QDoubleSpinBox,
     QFileDialog,
     QFrame,
@@ -53,6 +55,8 @@ from PySide6.QtWidgets import (
     QLayout,
     QLayoutItem,
     QLineEdit,
+    QListWidget,
+    QListWidgetItem,
     QMainWindow,
     QMenu,
     QMessageBox,
@@ -68,6 +72,7 @@ from PySide6.QtWidgets import (
     QStyleOptionFrame,
     QStyleOptionViewItem,
     QStyledItemDelegate,
+    QTabWidget,
     QTableView,
     QVBoxLayout,
     QWidget,
@@ -83,14 +88,15 @@ from bpic17_app.analyzer import (
     filter_sequence_relation,
     get_case_trace,
     get_environment_info,
-    run_full_analysis,
+    analyze_event_log as run_full_analysis,
 )
-from bpic17_app.discovery import DiscoveryResult, discover_process_model
-from bpic17_app.exporting import export_dataframe_csv, export_summary_rows
+from bpic17_app.discovery import DiscoveryResult, discover_process_model, petri_structure
+from bpic17_app.exporting import export_dataframe_csv, export_sublog_xes, export_summary_rows
 from bpic17_app.evaluation import (
     DiscoveredPetriNet, EvaluationResult, METRIC_DESCRIPTIONS, bounded_soundness, evaluate_petri_net,
 )
 from bpic17_app.graph_view import ProcessGraphView, save_png_image
+from bpic17_app.sublogs import CASE, SublogFilter, filter_sublog
 
 
 from bpic17_app.theme import DARK, LIGHT, icon, palette, stylesheet, ui_font
@@ -106,18 +112,13 @@ PAGES = (
     ("Duration & Activity Prevalence", "Compare case durations and activity prevalence across the split.", "duration"),
     ("Case Explorer", "Select a case to inspect its chronological event trace.", "cases"),
     ("Process Discovery & DFG", "Discover a model and inspect its nodes, edges, and relations.", "graph"),
+    ("Event Log Filtering", "Create a sublog and inspect its events and case variants.", "filter"),
 )
 
 
-DEFAULT_HIGHLIGHT_ACTIVITIES = {
-    "O_Accepted",
-    "O_Refused",
-    "O_Cancelled",
-    "W_Assess Potential Fraud",
-    "W_Assess potential fraud",
-}
 
 DISCOVERY_KPI_TITLES = ("CASES COVERED", "ELEMENTS", "EDGES / TRANSITIONS", "METRIC")
+COMPARISON_MINERS = {"alpha": "Alpha", "heuristics_petri": "Heuristics", "inductive_petri": "Inductive"}
 TABLE_HEADERS = {
     "case_id": "Case ID",
     "event_count": "Events",
@@ -236,12 +237,8 @@ class PandasTableModel(QAbstractTableModel):
                 act_val = str(self._df.iat[row, self._df.columns.get_loc("activity")])
                 if act_val in self._highlight:
                     light = getattr(self, "light_theme", False)
-                    if self._green_highlight or act_val == "O_Accepted":
+                    if self._green_highlight:
                         return QColor("#D1FAE5" if light else "#064E3B")
-                    if act_val in ("O_Cancelled", "O_Refused"):
-                        return QColor("#FEE2E2" if light else "#7F1D1D")
-                    if "fraud" in act_val.lower():
-                        return QColor("#FEF3C7" if light else "#78350F")
                     return QColor((LIGHT if light else DARK)["selected"])
         return None
 
@@ -404,11 +401,13 @@ class ExportWorker(QThread):
     """Write a captured export without accessing a widget or table model."""
 
     def __init__(
-        self, destination: str, save: Callable[[], Path | None], parent: QWidget
+        self, destination: str, save: Callable[[], Path | None], parent: QWidget,
+        on_success: Callable[[], None] | None = None,
     ) -> None:
         super().__init__(parent)
         self.destination = destination
         self._save: Optional[Callable[[], Path | None]] = save
+        self.on_success = on_success
         self.companion: Optional[Path] = None
         self.error: Optional[str] = None
 
@@ -1225,6 +1224,13 @@ class MainWindow(QMainWindow):
         self._applied_discovery: Optional[DiscoveryRequest] = None
         self._evaluation_model: DiscoveredPetriNet | None = None
         self._evaluation_result: EvaluationResult | None = None
+        self._compared_structure: dict[tuple[str, int], dict[str, dict[str, int]]] = {}
+        self._compared_quality: dict[tuple[str, int], dict[str, tuple[dict, dict]]] = {}
+        self._comparison_scope: tuple[str, int] | None = None
+        self._sublog_result: dict | None = None
+        self._saved_sublog: str | None = None
+        self._saved_sublog_origin: str | None = None
+        self._saved_sublog_catalog: tuple[list[str], list[str], list[str]] | None = None
         self.evaluation_worker: EvaluationWorker | None = None
         self._last_discovery_parameters: Optional[DiscoveryParameters] = None
         self._initial_discovery_pending = False
@@ -1256,6 +1262,12 @@ class MainWindow(QMainWindow):
         if hasattr(self, "_nav_buttons"):
             self._refresh_navigation()
         orientation = Qt.Vertical if event.size().width() < 980 else Qt.Horizontal
+        if hasattr(self, "_sublog_filter_row"):
+            self._sublog_filter_row.setDirection(
+                QBoxLayout.TopToBottom if orientation == Qt.Vertical else QBoxLayout.LeftToRight
+            )
+            self._sublog_filter_row.setStretch(0, 2 if orientation == Qt.Horizontal else 0)
+            self._sublog_filter_row.setStretch(1, 1 if orientation == Qt.Horizontal else 0)
         for splitter in self._adaptive_splitters:
             if splitter.orientation() != orientation:
                 sizes = splitter.property("defaultSizes") or splitter.sizes()
@@ -1334,7 +1346,7 @@ class MainWindow(QMainWindow):
         self._nav_buttons = {}
         for group, indices in (
             ("Workspace", (0, 5)),
-            ("Process Analysis", (1, 2, 3, 4)),
+            ("Process Analysis", (7, 1, 2, 3, 4)),
             ("Process Discovery", (6,)),
         ):
             label = QLabel(group)
@@ -1573,6 +1585,7 @@ class MainWindow(QMainWindow):
         self._build_tab_fast_slow()
         self._build_tab_case_explorer()
         self._build_tab_discovery()
+        self._build_tab_sublog()
         self.tabs.currentChanged.connect(self._populate_visible_tab)
         self.tabs.currentChanged.connect(self._update_page_header)
         self._update_page_header(0)
@@ -1597,6 +1610,7 @@ class MainWindow(QMainWindow):
             self.out_cases_table, self.rw_cases_table, self.rw_evidence_table,
             self.seq_witness_table, self.fs_comp_table, self.fs_slow_cases_table,
             self.explorer_cases_table, self.explorer_trace_table, self.disc_table,
+            self.sublog_events, self.sublog_variants, self.sublog_evidence,
         )
         for table in self._search_tables:
             table.export_requested.connect(self._export_table_csv)
@@ -1605,6 +1619,7 @@ class MainWindow(QMainWindow):
             "rework": (self.rw_apply_btn, self.rw_apply_btn.text()),
             "sequence": (self.seq_apply_btn, self.seq_apply_btn.text()),
             "duration": (self.recalc_fs_btn, self.recalc_fs_btn.text()),
+            "sublog": (self.sublog_apply, self.sublog_apply.text()),
         }
         for tab, controls in (
             ("outcome", (self.out_activity_combo, self.out_mode_combo, self.out_lifecycle_combo)),
@@ -1643,9 +1658,9 @@ class MainWindow(QMainWindow):
         layout.addWidget(self.validation_banner)
 
         cards_row = MetricLayout()
-        self.ov_card_cases = KpiCard("11.7 A · Total cases", "-", "Unique process instances")
+        self.ov_card_cases = KpiCard("Total cases", "-", "Unique process instances")
         self.ov_card_events = KpiCard("TOTAL EVENTS", "-", "Events across log")
-        self.ov_card_mean_ct = KpiCard("11.7 B · Mean cycle time", "-", "Days (unfiltered traces)")
+        self.ov_card_mean_ct = KpiCard("Mean cycle time", "-", "Days (unfiltered traces)")
         self.ov_card_median_ct = KpiCard("MEDIAN / MAX DURATION", "-", "Days")
         self.ov_card_timerange = KpiCard("LOG TIME SPAN", "-", "First to last timestamp")
         for c in (
@@ -1710,11 +1725,6 @@ class MainWindow(QMainWindow):
         self.out_apply_btn.setProperty("primary", True)
         self.out_apply_btn.clicked.connect(self.apply_outcome_filter)
         flayout.addWidget(self.out_apply_btn)
-        self._add_exercise_picker(flayout, "outcome", (
-            ("11.7 C · Accepted cases", ("O_Accepted", "contains", "All")),
-            ("11.7 D · Refused cases", ("O_Refused", "contains", "All")),
-            ("11.7 E · Cancelled endpoint", ("O_Cancelled", "ends_with", "All")),
-        ))
 
         self.out_pin_btn = QPushButton("Pin to Comparison")
         self.out_pin_btn.setObjectName("SecondaryBtn")
@@ -1810,10 +1820,6 @@ class MainWindow(QMainWindow):
         self.rw_apply_btn.setProperty("primary", True)
         self.rw_apply_btn.clicked.connect(self.apply_rework_filter)
         flayout.addWidget(self.rw_apply_btn)
-        self._add_exercise_picker(flayout, "rework", (
-            ("11.15 · Repeated complete", ("W_Assess potential fraud", "complete", 2, False, True)),
-            ("11.18 · Same identified resource", ("W_Assess potential fraud", "complete", 2, True, True)),
-        ))
 
         layout.addWidget(fbar)
 
@@ -1897,9 +1903,6 @@ class MainWindow(QMainWindow):
         self.seq_apply_btn.setProperty("primary", True)
         self.seq_apply_btn.clicked.connect(self.apply_sequence_filter)
         flayout.addWidget(self.seq_apply_btn)
-        self._add_exercise_picker(flayout, "sequence", (
-            ("11.22 · Cancelled then accepted", ("O_Cancelled", "O_Accepted", "eventually_follows", "All")),
-        ))
 
         layout.addWidget(fbar)
 
@@ -1965,14 +1968,14 @@ class MainWindow(QMainWindow):
         self.cfs_fast = KpiCard("FAST CASES (< THRESHOLD)", "-", "Below threshold")
         self.cfs_slow = KpiCard("SLOW CASES (≥ THRESHOLD)", "-", "At or above threshold")
         self.cfs_slow_max = KpiCard("SLOW MEAN / MAX DURATION", "-", "Cycle time in days")
-        self.cfs_slow_end_cancel = KpiCard(
-            "Slow cases ending in O_Cancelled", "-", "Canceled endpoint comparison"
+        self.cfs_slow_endpoint = KpiCard(
+            "Most common slow endpoint", "-", "Final activity among slow cases"
         )
         for c in (
             self.cfs_fast,
             self.cfs_slow,
             self.cfs_slow_max,
-            self.cfs_slow_end_cancel,
+            self.cfs_slow_endpoint,
         ):
             cards_row.addWidget(c)
         layout.addLayout(cards_row)
@@ -2035,7 +2038,7 @@ class MainWindow(QMainWindow):
         flayout.setSpacing(12)
 
         self.explorer_highlight_combo = QComboBox()
-        self.explorer_highlight_combo.addItem("Default (Outcomes & Fraud Assessment)")
+        self.explorer_highlight_combo.addItem("No highlight")
         self.explorer_highlight_combo.currentIndexChanged.connect(
             self._on_explorer_highlight_changed
         )
@@ -2061,7 +2064,6 @@ class MainWindow(QMainWindow):
 
         self.explorer_trace_table = SearchableTableWidget(
             "Chronological Event Trace",
-            highlight_activities=set(DEFAULT_HIGHLIGHT_ACTIVITIES),
         )
         trace_view = self.explorer_trace_table.table
         trace_view.setItemDelegate(TraceHighlightDelegate(trace_view))
@@ -2095,8 +2097,9 @@ class MainWindow(QMainWindow):
         self.disc_algo_combo.addItem("DFG (Frequency)", "dfg_frequency")
         self.disc_algo_combo.addItem("DFG (Elapsed Gaps)", "dfg_performance")
         self.disc_algo_combo.addItem("Alpha Miner", "alpha")
-        self.disc_algo_combo.addItem("Heuristics Miner", "heuristics")
+        self.disc_algo_combo.addItem("Heuristics Miner (Petri Net)", "heuristics_petri")
         self.disc_algo_combo.addItem("Inductive Miner (Petri Net)", "inductive_petri")
+        self.disc_algo_combo.addItem("Heuristics Net (Dependencies)", "heuristics")
         self.disc_algo_combo.addItem("Inductive Miner (Process Tree)", "inductive_tree")
         self.disc_algo_combo.currentIndexChanged.connect(
             self._sync_discovery_param_visibility
@@ -2148,6 +2151,9 @@ class MainWindow(QMainWindow):
         self.evaluation_toggle = QPushButton("Evaluation Results")
         self.evaluation_toggle.setCheckable(True)
         flayout.addWidget(self.evaluation_toggle)
+        self.disc_comparison_btn = QPushButton("Compare Models")
+        self.disc_comparison_btn.setCheckable(True)
+        flayout.addWidget(self.disc_comparison_btn)
 
         self.disc_fit_btn = QPushButton("Fit View")
         self.disc_fit_btn.setObjectName("SecondaryBtn")
@@ -2207,6 +2213,44 @@ class MainWindow(QMainWindow):
         self.evaluation_panel.hide()
         layout.addWidget(self.evaluation_panel)
 
+        comparison = QFrame()
+        comparison.setObjectName("AnalysisPanel")
+        comparison_layout = QVBoxLayout(comparison)
+        comparison_header = QHBoxLayout()
+        self.disc_comparison_context = QLabel("Discover a Petri net to begin comparing models.")
+        self.disc_comparison_context.setWordWrap(True)
+        self.disc_comparison_export = QPushButton("Export Comparison CSV")
+        self.disc_comparison_export.clicked.connect(self._export_model_comparison)
+        comparison_header.addWidget(self.disc_comparison_context, stretch=1)
+        comparison_header.addWidget(self.disc_comparison_export)
+        comparison_layout.addLayout(comparison_header)
+        for title, attribute, height in (
+            ("Petri Net Structure", "disc_structure_model", 137),
+            ("Model Quality", "disc_quality_model", 162),
+        ):
+            comparison_layout.addWidget(QLabel(title))
+            model = PandasTableModel(pd.DataFrame())
+            view = QTableView()
+            view.setAccessibleName(title)
+            view.setModel(model)
+            model.setParent(view)
+            view.verticalHeader().hide()
+            view.verticalHeader().setDefaultSectionSize(25)
+            view.horizontalHeader().setSectionResizeMode(QHeaderView.Stretch)
+            view.setFixedHeight(height)
+            comparison_layout.addWidget(view)
+            setattr(self, attribute, model)
+            if attribute == "disc_quality_model":
+                view.selectionModel().currentChanged.connect(self._show_comparison_diagnostic)
+        self.disc_comparison_diagnostic = QPlainTextEdit(readOnly=True)
+        self.disc_comparison_diagnostic.setAccessibleName("Selected metric diagnostics")
+        self.disc_comparison_diagnostic.setMaximumHeight(82)
+        self.disc_comparison_diagnostic.hide()
+        comparison_layout.addWidget(self.disc_comparison_diagnostic)
+        self.disc_comparison_btn.toggled.connect(comparison.setVisible)
+        comparison.hide()
+        layout.addWidget(comparison)
+
         splitter = QSplitter(Qt.Horizontal)
         splitter.setHandleWidth(12)
 
@@ -2245,8 +2289,19 @@ class MainWindow(QMainWindow):
         inspector.setCheckable(True)
         inspector.setChecked(True)
         graph_controls.addWidget(inspector)
+        self.disc_activity_search = QLineEdit()
+        self.disc_activity_search.setProperty("analysisInput", True)
+        self.disc_activity_search.setAccessibleName("Find activities in model")
+        self.disc_activity_search.setPlaceholderText("Find activities, separated by commas")
+        self.disc_activity_search.returnPressed.connect(self._find_model_activities)
+        self.disc_activity_find = QPushButton("Find")
+        self.disc_activity_find.clicked.connect(self._find_model_activities)
         self.disc_graph_view.zoom_changed.connect(lambda scale: zoom.setText(f"{scale:.0%}"))
         graph_layout.addLayout(graph_controls)
+        find_layout = QHBoxLayout()
+        find_layout.addWidget(self.disc_activity_search, stretch=1)
+        find_layout.addWidget(self.disc_activity_find)
+        graph_layout.addLayout(find_layout)
         self.disc_empty_state = EmptyState("graph")
         self.disc_graph_body = QStackedWidget()
         self.disc_graph_body.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Ignored)
@@ -2279,14 +2334,317 @@ class MainWindow(QMainWindow):
         self.tabs.addWidget(tab)
 
     # ------------------------------------------------------------------
+    # Event Log Filtering
+    # ------------------------------------------------------------------
+    def _build_tab_sublog(self) -> None:
+        tab = QWidget()
+        layout = self._scrollable_page_layout(tab)
+        compact = self.width() < 980
+        self._sublog_filter_row = QBoxLayout(QBoxLayout.TopToBottom if compact else QBoxLayout.LeftToRight)
+        self._sublog_filter_row.setSpacing(6)
+        layout.addLayout(self._sublog_filter_row)
+        controls = QWidget()
+        control_layout = QVBoxLayout(controls)
+        control_layout.setContentsMargins(0, 0, 0, 0)
+        self._sublog_filter_row.addWidget(controls, 0 if compact else 2, Qt.AlignTop)
+
+        header = FilterLayout()
+        self.sublog_source = QComboBox()
+        self.sublog_source.addItem("Active log", False)
+        _add_labeled_control(header, "&Source log", self.sublog_source)
+        self.sublog_mode = QComboBox()
+        for label, mode in (
+            ("Activity name", "activity"), ("Lifecycle", "lifecycle"),
+            ("Case attribute range", "attribute"), ("Case contains activity", "case_activity"),
+            ("First and last activity", "endpoints"), ("Case start month", "start_month"),
+            ("Most frequent variants", "variants"),
+        ):
+            self.sublog_mode.addItem(label, mode)
+        _add_labeled_control(header, "&Filter", self.sublog_mode)
+        self.sublog_apply = QPushButton("Apply Filter")
+        self.sublog_apply.setProperty("primary", True)
+        self.sublog_apply.clicked.connect(self._apply_sublog)
+        header.addWidget(self.sublog_apply)
+        self.sublog_export = QPushButton("Export XES")
+        self.sublog_export.clicked.connect(self._export_sublog)
+        header.addWidget(self.sublog_export)
+        control_layout.addLayout(header)
+
+        self.sublog_match = QComboBox()
+        for label, mode in (
+            ("Select activities", "selection"), ("Exact Match", "exact"),
+            ("Starts With", "starts"), ("Ends With", "ends"),
+            ("Contains", "contains"), ("RegEx", "regex"),
+        ):
+            self.sublog_match.addItem(label, mode)
+        self.sublog_pattern = QLineEdit()
+        self.sublog_lifecycle = QComboBox()
+        self.sublog_attribute = QComboBox()
+        self.sublog_minimum = QLineEdit()
+        self.sublog_maximum = QLineEdit()
+        self.sublog_contains = QComboBox()
+        self.sublog_missing = QComboBox()
+        self.sublog_start = QComboBox()
+        self.sublog_end = QComboBox()
+        self.sublog_evidence_activity = QComboBox()
+        self.sublog_month = QLineEdit()
+        self.sublog_month.setPlaceholderText("YYYY-MM")
+        self.sublog_k = QSpinBox()
+        self.sublog_k.setRange(1, 1_000_000)
+        self.sublog_k.setValue(5)
+
+        inputs = FilterLayout()
+        self._sublog_groups = {
+            mode: [_add_labeled_control(inputs, label, control) for label, control in controls]
+            for mode, controls in (
+                ("activity", (("&Match", self.sublog_match), ("&Pattern", self.sublog_pattern))),
+                ("lifecycle", (("&Lifecycle", self.sublog_lifecycle),)),
+                ("attribute", (("Case &attribute", self.sublog_attribute), ("Mi&nimum", self.sublog_minimum),
+                               ("Ma&ximum", self.sublog_maximum))),
+                ("case_activity", (("&Contains", self.sublog_contains), ("Check cases &missing", self.sublog_missing))),
+                ("endpoints", (("&First activity", self.sublog_start), ("&Last activity", self.sublog_end))),
+                ("start_month", (("&Month in original time zone", self.sublog_month),)),
+                ("variants", (("&Top variants", self.sublog_k),)),
+            )
+        }
+        _add_labeled_control(inputs, "Measure cases containing", self.sublog_evidence_activity)
+        control_layout.addLayout(inputs)
+
+        self.sublog_picker = QFrame()
+        picker = QVBoxLayout(self.sublog_picker)
+        picker.setContentsMargins(0, 0, 0, 0)
+        search = QLineEdit()
+        search.setProperty("analysisInput", True)
+        search.setPlaceholderText("Find an activity to select")
+        search.setAccessibleName("Search activity choices")
+        search.textChanged.connect(self._search_sublog_activities)
+        picker.addWidget(search)
+        self.sublog_activity_search = search
+        self.sublog_checklist = QListWidget()
+        self.sublog_checklist.setObjectName("ActivitySelection")
+        self.sublog_checklist.setAccessibleName("Select activities to retain")
+        self.sublog_checklist.setMaximumHeight(120)
+        picker.addWidget(self.sublog_checklist)
+        self._sublog_filter_row.addWidget(self.sublog_picker, 0 if compact else 1, Qt.AlignTop)
+
+        cards = MetricLayout()
+        self.sublog_kpis = [KpiCard(label) for label in ("Cases", "Events", "Activities", "Variants")]
+        for card in self.sublog_kpis:
+            cards.addWidget(card)
+        layout.addLayout(cards)
+        self._add_filter_status(layout, "sublog")
+        self.sublog_results = QTabWidget()
+        self.sublog_results.setObjectName("SublogResults")
+        self.sublog_events = SearchableTableWidget("Filtered Events", enable_inspect_btn=True)
+        self.sublog_variants = SearchableTableWidget("Variant Ranking")
+        self.sublog_evidence = SearchableTableWidget("Supporting Evidence", enable_inspect_btn=True)
+        for label, table in (("Events", self.sublog_events), ("Variants", self.sublog_variants),
+                             ("Evidence", self.sublog_evidence)):
+            self.sublog_results.addTab(table, label)
+        self.sublog_events.case_selected.connect(self._inspect_sublog_case)
+        self.sublog_evidence.case_selected.connect(self._inspect_sublog_case)
+        self.sublog_results.setMinimumHeight(330)
+        layout.addWidget(self.sublog_results, stretch=1)
+
+        self.sublog_mode.currentIndexChanged.connect(self._sublog_mode_changed)
+        self.sublog_match.currentIndexChanged.connect(self._sync_sublog_fields)
+        self.sublog_source.currentIndexChanged.connect(self._sync_sublog_catalog)
+        for combo in (self.sublog_lifecycle, self.sublog_attribute, self.sublog_contains,
+                      self.sublog_missing, self.sublog_start, self.sublog_end, self.sublog_evidence_activity):
+            combo.currentIndexChanged.connect(self._sublog_edited)
+        for field in (self.sublog_pattern, self.sublog_minimum, self.sublog_maximum, self.sublog_month):
+            field.setProperty("analysisInput", True)
+            field.textChanged.connect(self._sublog_edited)
+            field.returnPressed.connect(self._apply_sublog)
+        self.sublog_k.valueChanged.connect(self._sublog_edited)
+        self.sublog_checklist.itemChanged.connect(self._sublog_edited)
+        self.tabs.addWidget(tab)
+        self._sync_sublog_fields()
+
+    def _sublog_edited(self, *_args) -> None:
+        if hasattr(self, "_filter_buttons"):
+            self._invalidate_filter("sublog")
+
+    def _sublog_mode_changed(self) -> None:
+        self.sublog_source.setCurrentIndex(
+            1 if self.sublog_mode.currentData() == "endpoints" and self.sublog_source.count() > 1 else 0
+        )
+        self._sync_sublog_fields()
+
+    def _sync_sublog_fields(self) -> None:
+        mode = self.sublog_mode.currentData()
+        select_activities = mode == "activity" and self.sublog_match.currentData() == "selection"
+        for key, groups in self._sublog_groups.items():
+            for group in groups:
+                group.setVisible(key == mode)
+        self._sublog_groups["activity"][1].setVisible(mode == "activity" and not select_activities)
+        self.sublog_picker.setVisible(select_activities)
+        self._sublog_edited()
+
+    def _search_sublog_activities(self, text: str) -> None:
+        term = text.casefold()
+        for row in range(self.sublog_checklist.count()):
+            item = self.sublog_checklist.item(row)
+            item.setHidden(term not in item.text().casefold())
+
+    @staticmethod
+    def _sublog_catalog(events: pd.DataFrame) -> tuple[list[str], list[str], list[str]]:
+        def values(key: str) -> list[str]:
+            return sorted(events[key].dropna().astype(str).unique()) if key in events else []
+
+        return (
+            values("concept:name"), values("lifecycle:transition"),
+            sorted(key for key in events.columns if key.startswith("case:") and key != CASE),
+        )
+
+    def _sync_sublog_catalog(self) -> None:
+        if self.bundle is None:
+            return
+        if self.sublog_source.currentData() and self._saved_sublog_catalog is not None:
+            activities, lifecycles, attributes = self._saved_sublog_catalog
+        else:
+            activities = self.bundle.validation["activities"]
+            lifecycles = self.bundle.validation["lifecycle_values"]
+            attributes = sorted(key for key in self.bundle.df.columns if key.startswith("case:") and key != CASE)
+        for combo, choices in (
+            (self.sublog_lifecycle, lifecycles), (self.sublog_attribute, attributes),
+            (self.sublog_contains, activities), (self.sublog_missing, activities),
+            (self.sublog_start, activities), (self.sublog_end, activities),
+            (self.sublog_evidence_activity, activities),
+        ):
+            previous = combo.currentText()
+            with QSignalBlocker(combo):
+                combo.clear()
+                combo.addItems(["", *choices])
+                combo.setCurrentIndex(max(0, combo.findText(previous, Qt.MatchExactly)))
+        checked = set(self._sublog_checked_activities())
+        with QSignalBlocker(self.sublog_checklist):
+            self.sublog_checklist.clear()
+            for activity in activities:
+                item = QListWidgetItem(activity, self.sublog_checklist)
+                item.setFlags(item.flags() | Qt.ItemIsUserCheckable)
+                item.setCheckState(Qt.Checked if activity in checked else Qt.Unchecked)
+        self._search_sublog_activities(self.sublog_activity_search.text())
+        self._sublog_edited()
+
+    def _sublog_checked_activities(self) -> tuple[str, ...]:
+        return tuple(item.text() for index in range(self.sublog_checklist.count())
+                     if (item := self.sublog_checklist.item(index)).checkState() == Qt.Checked)
+
+    def _sublog_parameters(self) -> tuple:
+        mode = self.sublog_mode.currentData()
+        fields = {}
+        if mode == "activity":
+            match = self.sublog_match.currentData()
+            fields = {"match": match, "activities": self._sublog_checked_activities()} if match == "selection" else {
+                "match": match, "pattern": self.sublog_pattern.text()}
+        elif mode == "lifecycle":
+            fields["lifecycle"] = self.sublog_lifecycle.currentText()
+        elif mode == "attribute":
+            fields = {"case_attribute": self.sublog_attribute.currentText(), "minimum": self.sublog_minimum.text(),
+                      "maximum": self.sublog_maximum.text()}
+        elif mode == "case_activity":
+            fields = {"contains": self.sublog_contains.currentText(), "missing": self.sublog_missing.currentText()}
+        elif mode == "endpoints":
+            fields = {"start": self.sublog_start.currentText(), "end": self.sublog_end.currentText()}
+        elif mode == "start_month":
+            fields["month"] = self.sublog_month.text().strip()
+        elif mode == "variants":
+            fields["top_k"] = self.sublog_k.value()
+        saved = bool(self.sublog_source.currentData())
+        source = self._saved_sublog if saved else self.bundle.file_path
+        return SublogFilter(mode, evidence=self.sublog_evidence_activity.currentText(), **fields), source, saved
+
+    def _apply_sublog(self) -> None:
+        if self.bundle is not None and self.worker is None:
+            self._queue_filter("sublog", self._sublog_parameters(), filter_sublog)
+
+    def _show_sublog(self, result: dict) -> None:
+        self._sublog_result = result
+        for card, count in zip(self.sublog_kpis, result["summary"]):
+            card.set_metrics(f"{count:,}")
+        events = result["events"].rename(columns={CASE: "case_id"})
+        leading = [name for name in ("case_id", "concept:name", "time:timestamp", "lifecycle:transition", "org:resource")
+                   if name in events]
+        self.sublog_events.set_dataframe(events.loc[:, leading + [name for name in events if name not in leading]])
+        self.sublog_variants.set_dataframe(result["variants"])
+        self.sublog_evidence.set_dataframe(result["evidence"])
+        self.sublog_results.setTabEnabled(2, bool(len(result["evidence"].columns)))
+
+    def _inspect_sublog_case(self, case_id: str) -> None:
+        if self._sublog_result is None:
+            return
+        events = self._sublog_result["events"]
+        dialog = QDialog(self)
+        dialog.setWindowTitle(f"Filtered trace · {case_id}")
+        dialog.resize(960, 480)
+        layout = QVBoxLayout(dialog)
+        table = SearchableTableWidget(f"Case {case_id}")
+        table.set_dataframe(events.loc[events[CASE].eq(case_id)].rename(columns={CASE: "case_id"}))
+        table.export_btn.hide()
+        layout.addWidget(table)
+        dialog.exec()
+
+    def _export_sublog(self) -> None:
+        result = self._sublog_result
+        if result is None or result["events"].empty or not self._can_export():
+            return
+        proposed = Path(result["source"]).name.removesuffix(".gz").removesuffix(".xes") + "_filtered.xes"
+        path, _ = QFileDialog.getSaveFileName(self, "Export Filtered Event Log", proposed, "XES Event Log (*.xes)")
+        if not path or result is not self._sublog_result or not self._can_export():
+            return
+        if Path(path).suffix.lower() != ".xes":
+            path += ".xes"
+        protected = (self.bundle.file_path, result["source"])
+        if result["rule"]["mode"] != "activity" and self._saved_sublog:
+            protected += (self._saved_sublog,)
+        generation = self._dataset_generation
+
+        def remember() -> None:
+            if generation != self._dataset_generation or result["rule"]["mode"] != "activity":
+                return
+            self._saved_sublog = str(Path(path).resolve())
+            self._saved_sublog_origin = self.bundle.file_path
+            self._saved_sublog_catalog = self._sublog_catalog(result["events"])
+            self._refresh_sublog_sources()
+
+        self._start_export(path, partial(export_sublog_xes, result["events"], path, protected=protected), remember)
+
+    def _refresh_sublog_sources(self) -> None:
+        with QSignalBlocker(self.sublog_source):
+            use_saved = self.sublog_mode.currentData() == "endpoints" or bool(self.sublog_source.currentData())
+            self.sublog_source.clear()
+            self.sublog_source.addItem(f"Active log · {self.bundle.file_name}", False)
+            if (self.bundle.file_path == self._saved_sublog_origin and self._saved_sublog
+                    and Path(self._saved_sublog).is_file()):
+                self.sublog_source.addItem(f"Saved sublog · {Path(self._saved_sublog).name}", True)
+                self.sublog_source.setCurrentIndex(int(use_saved))
+        self._sync_sublog_catalog()
+
+    def _reset_sublog_inputs(self) -> None:
+        self.sublog_mode.setCurrentIndex(0)
+        self.sublog_source.setCurrentIndex(0)
+        self.sublog_match.setCurrentIndex(0)
+        for field in (self.sublog_pattern, self.sublog_minimum, self.sublog_maximum,
+                      self.sublog_month, self.sublog_activity_search):
+            field.clear()
+        for combo in (self.sublog_lifecycle, self.sublog_attribute, self.sublog_contains,
+                      self.sublog_missing, self.sublog_start, self.sublog_end, self.sublog_evidence_activity):
+            combo.setCurrentIndex(0)
+        self.sublog_k.setValue(5)
+        with QSignalBlocker(self.sublog_checklist):
+            for index in range(self.sublog_checklist.count()):
+                self.sublog_checklist.item(index).setCheckState(Qt.Unchecked)
+        self.sublog_results.setCurrentIndex(0)
+        self._sync_sublog_fields()
+
+    # ------------------------------------------------------------------
     # File Loading & Worker Handlers
     # ------------------------------------------------------------------
     def prompt_open_xes(self) -> None:
         if self._closing or self.worker is not None:
             return
-        default_dir = os.path.abspath("ignore_TUGAS-PM4PY")
-        if not os.path.isdir(default_dir):
-            default_dir = os.getcwd()
+        default_dir = str(Path(self.bundle.file_path).parent) if self.bundle else os.getcwd()
         path, _ = QFileDialog.getOpenFileName(
             self,
             "Select XES Event Log",
@@ -2375,6 +2733,10 @@ class MainWindow(QMainWindow):
         self.export_summary_btn.setEnabled(can_export)
         self.export_all_act.setEnabled(can_export)
         self.disc_export_btn.setEnabled(can_export and self._has_displayed_model())
+        self.sublog_export.setEnabled(
+            can_export and self._sublog_result is not None and not self._sublog_result["events"].empty
+            and self._applied_filter_settings.get("sublog") == self._sublog_parameters()
+        )
         for table in self._search_tables:
             table._export_allowed = can_export
             table._interaction_allowed = has_dataset
@@ -2526,6 +2888,10 @@ class MainWindow(QMainWindow):
         """Populate dynamic dropdowns and initial views from an AnalysisBundle."""
         settings = self._capture_view_settings() if preserve_settings and self.bundle else None
         self._dataset_generation += 1
+        self._compared_structure.clear()
+        self._compared_quality.clear()
+        self._comparison_scope = None
+        self._refresh_model_comparison()
         self._invalidate_discovery_request()
         self._invalidate_all_filters()
         self._applied_filter_settings.clear()
@@ -2537,6 +2903,9 @@ class MainWindow(QMainWindow):
             self._threshold_line = None
             self.fs_fig.clear()
         self.bundle = bundle
+        self._refresh_sublog_sources()
+        if not preserve_settings:
+            self._reset_sublog_inputs()
         if self._duration_defaults is not None:
             bundle.fast_slow = self._duration_defaults
         self._displayed_case_id = None
@@ -2592,20 +2961,23 @@ class MainWindow(QMainWindow):
 
         self.explorer_highlight_combo.blockSignals(True)
         self.explorer_highlight_combo.clear()
-        self.explorer_highlight_combo.addItem("Default (Outcomes & Fraud Assessment)")
+        self.explorer_highlight_combo.addItem("No highlight")
         for act in activities:
             self.explorer_highlight_combo.addItem(act)
         self.explorer_highlight_combo.blockSignals(False)
 
-        # Set sensible initial selections based on activities in log
-        self._set_combo_if_exists(self.out_activity_combo, "O_Accepted")
-        self._set_combo_if_exists(
-            self.rw_activity_combo,
-            "W_Assess potential fraud",
-            fallback="W_Assess Potential Fraud",
-        )
-        self._set_combo_if_exists(self.seq_first_combo, "O_Cancelled")
-        self._set_combo_if_exists(self.seq_second_combo, "O_Accepted")
+        if self.seq_second_combo.count() > 1:
+            self.seq_second_combo.setCurrentIndex(1)
+        # Older callers can provide a bundle with precomputed examples.
+        accepted = bundle.ex_11_7.get("accepted_filter")
+        for combo, saved, key in (
+            (self.out_activity_combo, accepted, "activity"),
+            (self.rw_activity_combo, bundle.ex_11_15, "activity"),
+            (self.seq_first_combo, bundle.ex_11_22, "first_activity"),
+            (self.seq_second_combo, bundle.ex_11_22, "second_activity"),
+        ):
+            if saved and (index := combo.findText(saved[key], Qt.MatchFixedString)) >= 0:
+                combo.setCurrentIndex(index)
         self._restore_view_settings(settings)
 
         # Tab 1: Overview
@@ -2656,6 +3028,8 @@ class MainWindow(QMainWindow):
         self.reset_outcome_comparison()
         applied = settings.applied_filters if settings else {}
         self.apply_outcome_filter(applied.get("outcome"))
+        if "sublog" in applied:
+            self._queue_filter("sublog", applied["sublog"], filter_sublog)
 
         # Tab 3: Rework & Resource Filter
         self.apply_rework_filter(applied.get("rework"))
@@ -2748,60 +3122,9 @@ class MainWindow(QMainWindow):
         self._filter_status_labels[tab] = label
         layout.addWidget(label)
 
-    def _add_exercise_picker(self, layout: QLayout, tab: str, presets: tuple) -> None:
-        picker = QComboBox()
-        picker.addItem("Choose an exercise")
-        for label, parameters in presets:
-            picker.addItem(label, parameters)
-        picker.activated.connect(lambda index: self._apply_exercise(tab, picker, index))
-        _add_labeled_control(layout, "BPIC17 Exercise", picker)
-
-    def _apply_exercise(self, tab: str, picker: QComboBox, index: int) -> None:
-        parameters = picker.itemData(index)
-        label = picker.itemText(index)
-        picker.setCurrentIndex(0)
-        if parameters is None:
-            return
-        if self.bundle is None or self.worker is not None:
-            QMessageBox.information(self, label, "Open an event log before running this exercise.")
-            return
-        if tab == "outcome":
-            activity, mode, lifecycle = parameters
-            activities = ((self.out_activity_combo, activity),)
-            controls = ((self.out_mode_combo, self.out_mode_combo.findData(mode)),
-                        (self.out_lifecycle_combo, self.out_lifecycle_combo.findText(lifecycle)))
-            apply = self.apply_outcome_filter
-        elif tab == "rework":
-            activity, lifecycle, count, same, exclude = parameters
-            validation = self.bundle.validation
-            if not any(value.casefold() == lifecycle for value in validation["lifecycle_values"]) or (
-                same and not validation["has_resource"]
-            ):
-                QMessageBox.information(self, label, "The log needs complete events and, for 11.18, identified resources.")
-                return
-            activities = ((self.rw_activity_combo, activity), (self.rw_lifecycle_combo, lifecycle))
-            controls = ((self.rw_scope_combo, self.rw_scope_combo.findData(same)),)
-            apply = self.apply_rework_filter
-        else:
-            first, second, relation, lifecycle = parameters
-            activities = ((self.seq_first_combo, first), (self.seq_second_combo, second))
-            controls = ((self.seq_rel_combo, self.seq_rel_combo.findData(relation)),
-                        (self.seq_lifecycle_combo, self.seq_lifecycle_combo.findText(lifecycle)))
-            apply = self.apply_sequence_filter
-        selections = [(combo, next((i for i in range(combo.count())
-                                    if combo.itemText(i).casefold() == text.casefold()), -1))
-                      for combo, text in activities]
-        if any(i < 0 for _, i in (*selections, *controls)):
-            QMessageBox.information(self, label, "The required activity or filter is unavailable for this log.")
-            return
-        for combo, i in (*selections, *controls):
-            combo.setCurrentIndex(i)
-        if tab == "rework":
-            self.rw_min_spin.setValue(count)
-            self.rw_exclude_empty_chk.setChecked(exclude)
-        apply()
-
     def _filter_parameters(self, tab: str) -> tuple[Any, ...]:
+        if tab == "sublog":
+            return self._sublog_parameters()
         if tab == "outcome":
             return (
                 self.out_activity_combo.currentText(),
@@ -2828,6 +3151,11 @@ class MainWindow(QMainWindow):
             message = "Open an XES event log to see results."
         elif applied is None:
             message = "No applied result yet."
+        elif tab == "sublog":
+            result = self._sublog_result
+            message = f"Source: {Path(result['source']).name}"
+            if result["message"]:
+                message += f" · {result['message']}"
         elif tab == "outcome":
             activity, rule, lifecycle = applied
             rule_text = {
@@ -2864,33 +3192,27 @@ class MainWindow(QMainWindow):
             self._show_rework_filter(result)
         elif tab == "sequence":
             self._show_sequence_filter(result)
+        elif tab == "sublog":
+            self._show_sublog(result)
         else:
             self._apply_duration_result(result)
         self._update_filter_status(tab)
 
     def _clear_filter_results(self) -> None:
         self.current_outcome_result = None
+        self._sublog_result = None
         for table in (
             self.out_cases_table, self.rw_cases_table, self.rw_evidence_table,
-            self.seq_witness_table,
+            self.seq_witness_table, self.sublog_events, self.sublog_variants, self.sublog_evidence,
         ):
             table.set_dataframe(pd.DataFrame())
         for card in (
             self.out_card_rule, self.out_card_cases, self.out_card_mean, self.out_card_med_max,
             self.rw_card_cases, self.rw_card_share, self.rw_card_events, self.rw_card_resources,
             self.seq_card_ans, self.seq_card_count, self.seq_card_denom, self.seq_card_pct,
+            *self.sublog_kpis,
         ):
             card.set_metrics("-")
-
-    @staticmethod
-    def _set_combo_if_exists(
-        combo: QComboBox, target: str, fallback: Optional[str] = None
-    ) -> None:
-        idx = combo.findText(target, Qt.MatchFixedString)
-        if idx < 0 and fallback:
-            idx = combo.findText(fallback, Qt.MatchFixedString)
-        if idx >= 0:
-            combo.setCurrentIndex(idx)
 
     # ------------------------------------------------------------------
     # Tab 2 Handlers (Activity & Endpoint Filter)
@@ -2967,7 +3289,14 @@ class MainWindow(QMainWindow):
     def reset_outcome_comparison(self) -> None:
         if not self.bundle:
             return
-        base_df = self.bundle.ex_11_7["summary_table"]
+        overview = self.bundle.overview
+        base_df = pd.DataFrame([{
+            "filter_rule": "All Cases", "case_count": overview["total_cases"],
+            "total_cases": overview["total_cases"], "case_pct": 100.0,
+            "mean_cycle_time_days": round(overview["mean_cycle_time_days"], 2),
+            "median_cycle_time_days": round(overview["median_cycle_time_days"], 2),
+            "max_cycle_time_days": round(overview["max_cycle_time_days"], 2),
+        }])
         self.pinned_outcome_rows = base_df.to_dict(orient="records")
         self.out_comparison_table.set_dataframe(base_df)
 
@@ -2992,7 +3321,7 @@ class MainWindow(QMainWindow):
 
         preset = self.bundle.ex_11_18 if same_res else self.bundle.ex_11_15
         if (
-            act.strip().lower() == preset["activity"].strip().lower()
+            preset and act.strip().lower() == preset["activity"].strip().lower()
             and lc.strip().lower() == preset["lifecycle"].strip().lower()
             and min_cnt == preset["min_count"]
             and (not same_res or excl_empty == preset["exclude_empty_resource"])
@@ -3087,7 +3416,7 @@ class MainWindow(QMainWindow):
             return
 
         preset = self.bundle.ex_11_22
-        if (act_a, act_b, rel, lc) == (
+        if preset and (act_a, act_b, rel, lc) == (
             preset["first_activity"], preset["second_activity"],
             preset["relation"], preset["lifecycle"],
         ):
@@ -3157,10 +3486,11 @@ class MainWindow(QMainWindow):
             f"{fs['slow_max_days']:.1f} days" if fs["slow_count"] else "—",
             f"Maximum · Mean: {slow_mean}" if fs["slow_count"] else "No slow cases",
         )
-        self.cfs_slow_end_cancel.set_metrics(
-            f"{fs['slow_end_o_cancelled']:,}",
-            f"{fs['slow_end_o_cancelled_pct']:.1f}% of slow cases · vs {fs['fast_end_o_cancelled']:,} in fast cases",
-        )
+        endpoints = fs["slow_cases_table"]["end_activity"].value_counts()
+        if endpoints.empty:
+            self.cfs_slow_endpoint.set_metrics("—", "No slow cases")
+        else:
+            self.cfs_slow_endpoint.set_metrics(str(endpoints.index[0]), f"{endpoints.iloc[0]:,} of {fs['slow_count']:,} slow cases")
         self.fs_comp_table.set_dataframe(fs["comparison_table"])
         self.fs_slow_cases_table.set_dataframe(fs["slow_cases_table"])
 
@@ -3326,7 +3656,7 @@ class MainWindow(QMainWindow):
 
     def _get_active_highlight_set(self) -> Set[str]:
         if self.explorer_highlight_combo.currentIndex() <= 0:
-            return set(DEFAULT_HIGHLIGHT_ACTIVITIES)
+            return set()
         applied_activities = self.explorer_highlight_combo.currentData()
         if applied_activities is not None:
             return set(applied_activities)
@@ -3375,8 +3705,8 @@ class MainWindow(QMainWindow):
     # ------------------------------------------------------------------
     def _sync_discovery_param_visibility(self) -> None:
         algo = self.disc_algo_combo.currentData() or "dfg_frequency"
-        show_freq = algo in ("dfg_frequency", "dfg_performance", "heuristics")
-        show_dep = algo == "heuristics"
+        show_freq = algo in ("dfg_frequency", "dfg_performance", "heuristics", "heuristics_petri")
+        show_dep = algo in ("heuristics", "heuristics_petri")
         show_noise = algo in ("inductive_petri", "inductive_tree")
 
         self.disc_min_freq_group.setVisible(show_freq)
@@ -3398,6 +3728,8 @@ class MainWindow(QMainWindow):
         self.disc_lifecycle_combo.setCurrentText("All")
         self.disc_variants_spin.setValue(0)
         self.disc_noise_spin.setValue(0.0)
+        self.disc_min_freq_spin.setValue(1)
+        self.disc_dep_spin.setValue(0.5)
 
     def _invalidate_discovery_request(self) -> None:
         self._discovery_request_id += 1
@@ -3429,9 +3761,9 @@ class MainWindow(QMainWindow):
                 f"Applied to {os.path.basename(request.file_path)} · {algorithm} · "
                 f"Lifecycle {params.lifecycle} · Top variants {variants}"
             )
-            if params.algorithm in ("dfg_frequency", "dfg_performance", "heuristics"):
+            if params.algorithm in ("dfg_frequency", "dfg_performance", "heuristics", "heuristics_petri"):
                 applied += f" · Min edge frequency {params.min_edge_freq:,}"
-            if params.algorithm == "heuristics":
+            if params.algorithm in ("heuristics", "heuristics_petri"):
                 applied += f" · Dependency {params.dependency_threshold:.2f}"
             if params.algorithm in ("inductive_petri", "inductive_tree"):
                 applied += f" · Noise {params.noise_threshold:.2f}"
@@ -3502,8 +3834,13 @@ class MainWindow(QMainWindow):
                 self._last_discovery_parameters = worker.request.parameters
                 self._applied_discovery = worker.request if result.nodes else None
                 detail = result.notice
-                if result.petri_net:
+                if result.algorithm in COMPARISON_MINERS and result.petri_net:
                     model = result.petri_net
+                    scope = (model.lifecycle, model.top_k_variants)
+                    self._comparison_scope = scope
+                    self._compared_structure.setdefault(scope, {})[model.algorithm] = petri_structure(model.net)
+                    self._compared_quality.get(scope, {}).pop(model.algorithm, None)
+                    self._refresh_model_comparison()
                     detail = (
                         f"{model.cases:,} cases · {model.events:,} events · {model.activities:,} activities"
                         f" · Discovery {model.discovery_seconds:.3f} s · PM4Py {model.pm4py_version}\n{detail}"
@@ -3517,7 +3854,7 @@ class MainWindow(QMainWindow):
         self._update_job_actions()
 
     def _apply_discovery_result(self, res: DiscoveryResult) -> None:
-        self._evaluation_model = res.petri_net
+        self._evaluation_model = res.petri_net if res.algorithm in COMPARISON_MINERS else None
         self._evaluation_result = None
         self.evaluation_toggle.setChecked(False)
         self.evaluation_details.clear()
@@ -3542,10 +3879,8 @@ class MainWindow(QMainWindow):
             )
             if res.nodes else ""
         )
-        if res.petri_net and self._graph_summary:
-            # Only show I/F tokens for Alpha and Inductive Petri Net, not Heuristics (which uses converted net)
-            if res.algorithm in ("alpha", "inductive_petri"):
-                self._graph_summary += " · I: initial tokens · F: final tokens"
+        if self._evaluation_model and self._graph_summary:
+            self._graph_summary += " · I: initial tokens · F: final tokens"
         self.disc_graph_body.setCurrentWidget(self.disc_graph_view if res.nodes else self.disc_empty_state)
         self.disc_graph_view.render_discovery(res)
 
@@ -3553,10 +3888,19 @@ class MainWindow(QMainWindow):
     def _on_graph_build_state(self, building: bool) -> None:
         can_navigate = not building and self.disc_graph_view.has_exportable_graph
         self.disc_fit_btn.setEnabled(can_navigate)
+        self.disc_activity_search.setEnabled(can_navigate)
+        self.disc_activity_find.setEnabled(can_navigate)
         for button in self._graph_zoom_buttons:
             button.setEnabled(can_navigate)
         self.disc_export_btn.setEnabled(self._can_export() and self._has_displayed_model())
         self.disc_inspect_lbl.setText("Building process graph…" if building else self._graph_summary)
+
+    def _find_model_activities(self) -> None:
+        query = self.disc_activity_search.text().strip()
+        count = self.disc_graph_view.find_activities(query)
+        self.disc_inspect_lbl.setText(
+            f"{count:,} matching activities" if query else self._graph_summary
+        )
 
     def _can_export(self) -> bool:
         return (
@@ -3570,13 +3914,15 @@ class MainWindow(QMainWindow):
             compatible and not discovery_running and self.evaluation_worker is None
             and self._pending_discovery is None
         )
-        # Show Heuristics Miner support in tooltip
         self.evaluate_btn.setToolTip(
             "Evaluate the displayed Petri net (Alpha, Heuristics, or Inductive) using its discovery input."
             if compatible else "Discover an Alpha, Heuristics, or Inductive Petri net to enable evaluation."
         )
         self.evaluation_toggle.setEnabled(compatible)
         self.evaluation_export_btn.setEnabled(compatible and self._evaluation_result is not None and self._can_export())
+        self.disc_comparison_export.setEnabled(
+            self._can_export() and bool(self._compared_quality.get(self._comparison_scope))
+        )
 
     @Slot()
     def _evaluate_model(self) -> None:
@@ -3609,7 +3955,11 @@ class MainWindow(QMainWindow):
                 self.evaluation_details.setPlainText(f"Evaluation failed: {worker.error}")
             else:
                 result = worker.result
-                details = [f"{key}: {value}" for key, value in self._evaluation_metadata(result).items()]
+                metadata = self._evaluation_metadata(result)
+                scope = (result.model.lifecycle, result.model.top_k_variants)
+                self._compared_quality.setdefault(scope, {})[result.model.algorithm] = (result.metrics, metadata)
+                self._refresh_model_comparison()
+                details = [f"{key}: {value}" for key, value in metadata.items()]
                 for name, metric in result.metrics.items():
                     value = metric.status if metric.value is None else f"{metric.value:.10g}"
                     note = "See diagnostics below" if metric.detail else METRIC_DESCRIPTIONS[name]
@@ -3620,6 +3970,68 @@ class MainWindow(QMainWindow):
         self._populate_visible_tab()
         self._start_pending_discovery()
         self._update_job_actions()
+
+    def _refresh_model_comparison(self) -> None:
+        scope = self._comparison_scope
+        structure = self._compared_structure.get(scope, {})
+        quality = self._compared_quality.get(scope, {})
+        if scope is None:
+            self.disc_comparison_context.setText("Discover a Petri net to begin comparing models.")
+        else:
+            lifecycle, variants = scope
+            self.disc_comparison_context.setText(
+                f"{self.bundle.file_name} · Lifecycle {lifecycle} · Top variants {variants or 'All'}"
+            )
+        rows = []
+        for label in ("Places", "Visible transitions", "Silent transitions", "Arcs"):
+            rows.append({"Element": label, **{
+                title: str(structure[key][label]) if key in structure else "—"
+                for key, title in COMPARISON_MINERS.items()
+            }})
+        self.disc_structure_model.set_dataframe(pd.DataFrame(rows))
+        rows = []
+        for name in METRIC_DESCRIPTIONS:
+            row = {"Metric": name}
+            for key, title in COMPARISON_MINERS.items():
+                metric = quality[key][0].get(name) if key in quality else None
+                if metric is None:
+                    row[title] = "—"
+                elif metric.value is not None:
+                    row[title] = f"{metric.value:.6g}"
+                else:
+                    row[title] = metric.status
+            rows.append(row)
+        self.disc_quality_model.set_dataframe(pd.DataFrame(rows))
+        self.disc_comparison_diagnostic.hide()
+
+    def _show_comparison_diagnostic(self, index: QModelIndex) -> None:
+        detail = ""
+        if index.isValid() and index.column() > 0:
+            algorithm = tuple(COMPARISON_MINERS)[index.column() - 1]
+            comparison = self._compared_quality.get(self._comparison_scope, {}).get(algorithm)
+            if comparison:
+                name = tuple(METRIC_DESCRIPTIONS)[index.row()]
+                metric = comparison[0].get(name)
+                if metric and metric.detail:
+                    detail = f"{COMPARISON_MINERS[algorithm]} · {name}\n{metric.detail}"
+        self.disc_comparison_diagnostic.setPlainText(detail)
+        self.disc_comparison_diagnostic.setVisible(bool(detail))
+
+    def _export_model_comparison(self) -> None:
+        scope = self._comparison_scope
+        quality = self._compared_quality.get(scope, {})
+        if not quality or not self._can_export():
+            return
+        frame = self.disc_quality_model.dataframe()
+        metadata = {
+            "report": "model_quality_comparison",
+            "models": {COMPARISON_MINERS[key]: {
+                **settings, "diagnostics": {name: metric.detail for name, metric in metrics.items() if metric.detail},
+            } for key, (metrics, settings) in quality.items()},
+        }
+        path, _ = QFileDialog.getSaveFileName(self, "Export Model Comparison", "model_comparison.csv", "CSV (*.csv)")
+        if path and self._can_export() and frame is self.disc_quality_model.dataframe():
+            self._start_export(path, partial(export_dataframe_csv, frame, path, provenance=metadata))
 
     def _evaluation_metadata(self, result: EvaluationResult) -> dict:
         model = result.model
@@ -3671,15 +4083,18 @@ class MainWindow(QMainWindow):
             "lifecycle": parameters.lifecycle,
             "top_k_variants": parameters.top_k_variants,
         }
-        if parameters.algorithm in ("dfg_frequency", "dfg_performance", "heuristics"):
+        if parameters.algorithm in ("dfg_frequency", "dfg_performance", "heuristics", "heuristics_petri"):
             settings["min_edge_freq"] = parameters.min_edge_freq
-        if parameters.algorithm == "heuristics":
+        if parameters.algorithm in ("heuristics", "heuristics_petri"):
             settings["dependency_threshold"] = parameters.dependency_threshold
         if parameters.algorithm in ("inductive_petri", "inductive_tree"):
             settings["noise_threshold"] = parameters.noise_threshold
         return settings
 
     def _table_export_settings(self, table: SearchableTableWidget) -> Dict[str, Any]:
+        if table in (self.sublog_events, self.sublog_variants, self.sublog_evidence) and self._sublog_result:
+            return {"source": "filtered_log", "source_file": Path(self._sublog_result["source"]).name,
+                    "settings": self._sublog_result["rule"]}
         for tables, tab, fields in (
             ((self.out_cases_table,), "outcome", ("activity", "mode", "lifecycle")),
             ((self.rw_cases_table, self.rw_evidence_table), "rework",
@@ -3698,7 +4113,7 @@ class MainWindow(QMainWindow):
                     )
                 return {"source": "interactive_filter", "filter": tab, "settings": settings}
         if table is self.out_comparison_table:
-            return {"source": "exercise_presets_and_pinned_filters", "settings": "Rules in CSV rows"}
+            return {"source": "pinned_filters", "settings": "Rules in CSV rows"}
         if table is self.explorer_trace_table:
             return {"source": "case_trace", "settings": {"case_id": self._displayed_case_id}}
         if table is self.disc_table and self._applied_discovery is not None:
@@ -3792,16 +4207,21 @@ class MainWindow(QMainWindow):
         bundle = self.bundle
         if bundle is None or not self._can_export():
             return
-        rows = build_overall_summary_rows(bundle)
+        rows = []
+        for rule in self.pinned_outcome_rows:
+            rows.append({"analysis_category": "Activity & Endpoint Filter", **{
+                "filter_rule": rule["filter_rule"], "case_count": rule["case_count"],
+                "denominator_cases": rule["total_cases"], "percentage": f"{rule['case_pct']:.2f}%",
+                "mean_cycle_time_days": rule["mean_cycle_time_days"],
+            }})
+        rows.extend(build_overall_summary_rows(bundle, include_legacy_examples=False))
         metadata = {
-            "report": "exercise_summary",
+            "report": "event_log_summary",
             "dataset": self._dataset_export_metadata(),
             "row_scope": "all_summary_rows",
             "rows_exported": len(rows),
             "sections": {
-                "activity_endpoint": "exercise_presets",
-                "rework": "exercise_presets",
-                "sequence": "exercise_preset",
+                "activity_endpoint": "pinned_filters",
                 "duration": {
                     "source": "applied_split",
                     "threshold_days": float(bundle.fast_slow["threshold_days"]),
@@ -3811,7 +4231,7 @@ class MainWindow(QMainWindow):
         exact = "Exact CSV (*.csv)"
         protected = "Spreadsheet-protected CSV (*.csv)"
         path, option = QFileDialog.getSaveFileName(
-            self, "Export Exercise Summary with Applied Duration Split",
+            self, "Export Event Log Summary",
             "event_log_summary.csv", f"{exact};;{protected}", exact,
         )
         if path and option in (exact, protected) and self._can_export():
@@ -3820,10 +4240,11 @@ class MainWindow(QMainWindow):
                 spreadsheet_protected=option == protected,
             ))
 
-    def _start_export(self, path: str, save: Callable[[], Path | None]) -> None:
+    def _start_export(self, path: str, save: Callable[[], Path | None],
+                      on_success: Callable[[], None] | None = None) -> None:
         if not self._can_export():
             return
-        self.export_worker = ExportWorker(path, save, self)
+        self.export_worker = ExportWorker(path, save, self, on_success)
         self.export_worker.finished.connect(self._on_export_stopped, Qt.QueuedConnection)
         self.statusBar().showMessage(f"Saving {Path(path).name}…")
         self._update_job_actions()
@@ -3849,6 +4270,8 @@ class MainWindow(QMainWindow):
         if error is not None:
             QMessageBox.critical(self, "Export failed", f"Could not save {path}.\n\n{error}")
         else:
+            if worker.on_success is not None:
+                worker.on_success()
             message = f"Saved to:\n{path}"
             if companion is not None:
                 message += f"\n\nProvenance:\n{companion}"

@@ -967,15 +967,17 @@ def get_case_trace(
         if "org:resource" in sub.columns
         else ""
     )
-    for extra_col in ("EventOrigin", "EventID", "OfferID", "Action"):
-        if extra_col in sub.columns:
-            out[extra_col] = sub[extra_col].fillna("").astype(str).to_numpy()
+    standard = {*REQUIRED_COLUMNS, LIFECYCLE_COLUMN, "org:resource", *out.columns}
+    for extra_col in sub.columns:
+        if extra_col not in standard and not extra_col.startswith("case:"):
+            out[extra_col] = sub[extra_col].astype("string").fillna("").to_numpy()
     return out
 
 
 def run_full_analysis(
     file_path: str,
     progress_cb: Optional[Callable[[str, int], None]] = None,
+    *, include_legacy_examples: bool = True,
 ) -> AnalysisBundle:
     """Load XES log and compute base tables & initial filter states."""
 
@@ -997,10 +999,12 @@ def run_full_analysis(
         start = stop
     overview = compute_overview(df, case_stats)
 
-    report("Initializing outcome, rework, sequence, and duration views...", 80)
-    ex_11_7 = analyze_11_7(df, case_stats)
-    ex_11_15, ex_11_18 = analyze_11_15_and_11_18(df, case_stats)
-    ex_11_22 = analyze_11_22(df, case_stats)
+    report("Computing duration and activity prevalence...", 80)
+    ex_11_7, ex_11_15, ex_11_18, ex_11_22 = {}, {}, {}, {}
+    if include_legacy_examples:
+        ex_11_7 = analyze_11_7(df, case_stats)
+        ex_11_15, ex_11_18 = analyze_11_15_and_11_18(df, case_stats)
+        ex_11_22 = analyze_11_22(df, case_stats)
     fast_slow = analyze_fast_slow(df, case_stats)
     duration_histogram = np.histogram(case_stats["duration_days"], bins=50)
 
@@ -1022,52 +1026,61 @@ def run_full_analysis(
     )
 
 
-def build_overall_summary_rows(bundle: AnalysisBundle) -> List[Dict[str, Any]]:
+def analyze_event_log(
+    file_path: str, progress_cb: Optional[Callable[[str, int], None]] = None,
+) -> AnalysisBundle:
+    return run_full_analysis(file_path, progress_cb, include_legacy_examples=False)
+
+
+def build_overall_summary_rows(
+    bundle: AnalysisBundle, *, include_legacy_examples: bool = True,
+) -> List[Dict[str, Any]]:
     """Build consolidated summary table for CSV export."""
     total_cases = bundle.overview["total_cases"]
     rows: List[Dict[str, Any]] = []
-    for _, r in bundle.ex_11_7["summary_table"].iterrows():
+    if include_legacy_examples and bundle.ex_11_7:
+        for _, r in bundle.ex_11_7["summary_table"].iterrows():
+            rows.append(
+                {
+                    "analysis_category": "Activity & Endpoint Filter",
+                    "filter_rule": r["filter_rule"],
+                    "case_count": r["case_count"],
+                    "denominator_cases": total_cases,
+                    "percentage": f"{r['case_pct']:.2f}%",
+                    "mean_cycle_time_days": f"{r['mean_cycle_time_days']:.2f}",
+                }
+            )
+
         rows.append(
             {
-                "analysis_category": "Activity & Endpoint Filter",
-                "filter_rule": r["filter_rule"],
-                "case_count": r["case_count"],
+                "analysis_category": "Rework Filter (Any Resource)",
+                "filter_rule": bundle.ex_11_15["filter_rule"],
+                "case_count": bundle.ex_11_15["case_count"],
                 "denominator_cases": total_cases,
-                "percentage": f"{r['case_pct']:.2f}%",
-                "mean_cycle_time_days": f"{r['mean_cycle_time_days']:.2f}",
+                "percentage": f"{bundle.ex_11_15['case_pct']:.4f}%",
+                "mean_cycle_time_days": "-",
             }
         )
-
-    rows.append(
-        {
-            "analysis_category": "Rework Filter (Any Resource)",
-            "filter_rule": bundle.ex_11_15["filter_rule"],
-            "case_count": bundle.ex_11_15["case_count"],
-            "denominator_cases": total_cases,
-            "percentage": f"{bundle.ex_11_15['case_pct']:.4f}%",
-            "mean_cycle_time_days": "-",
-        }
-    )
-    rows.append(
-        {
-            "analysis_category": "Rework Filter (Same Resource)",
-            "filter_rule": bundle.ex_11_18["filter_rule"],
-            "case_count": bundle.ex_11_18["case_count"],
-            "denominator_cases": total_cases,
-            "percentage": f"{bundle.ex_11_18['case_pct']:.4f}%",
-            "mean_cycle_time_days": "-",
-        }
-    )
-    rows.append(
-        {
-            "analysis_category": "Sequence Filter (Eventually Follows)",
-            "filter_rule": bundle.ex_11_22["filter_rule"],
-            "case_count": bundle.ex_11_22["case_count"],
-            "denominator_cases": bundle.ex_11_22["denominator_total_cases"],
-            "percentage": f"{bundle.ex_11_22['percentage']:.2f}%",
-            "mean_cycle_time_days": "-",
-        }
-    )
+        rows.append(
+            {
+                "analysis_category": "Rework Filter (Same Resource)",
+                "filter_rule": bundle.ex_11_18["filter_rule"],
+                "case_count": bundle.ex_11_18["case_count"],
+                "denominator_cases": total_cases,
+                "percentage": f"{bundle.ex_11_18['case_pct']:.4f}%",
+                "mean_cycle_time_days": "-",
+            }
+        )
+        rows.append(
+            {
+                "analysis_category": "Sequence Filter (Eventually Follows)",
+                "filter_rule": bundle.ex_11_22["filter_rule"],
+                "case_count": bundle.ex_11_22["case_count"],
+                "denominator_cases": bundle.ex_11_22["denominator_total_cases"],
+                "percentage": f"{bundle.ex_11_22['percentage']:.2f}%",
+                "mean_cycle_time_days": "-",
+            }
+        )
     rows.append(
         {
             "analysis_category": "Duration Split (Fast Cases)",

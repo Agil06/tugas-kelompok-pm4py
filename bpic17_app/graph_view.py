@@ -521,6 +521,26 @@ class ProcessGraphView(QGraphicsView):
     def reset_zoom(self) -> None:
         self.zoom_by(1.0 / self.transform().m11())
 
+    def find_activities(self, query: str) -> int:
+        terms = [part.strip().casefold() for part in query.split(",") if part.strip()]
+        matches = [
+            item for item in self._node_items.values()
+            if item.node.kind in {"transition", "activity", "leaf"}
+            and any(term in item.node.label.casefold() for term in terms)
+        ]
+        self._scene.clearSelection()
+        bounds = QRectF()
+        for item in matches:
+            item.setSelected(True)
+            bounds = bounds.united(item.sceneBoundingRect())
+        if matches:
+            self.fitInView(bounds.adjusted(-42, -42, 42, 42), Qt.KeepAspectRatio)
+            if self.transform().m11() > 1.35:
+                self.zoom_by(1.35 / self.transform().m11())
+            self.centerOn(bounds.center())
+            self.zoom_changed.emit(self.transform().m11())
+        return len(matches)
+
     def fit_graph(self) -> None:
         if self.is_building or not self._node_items:
             return

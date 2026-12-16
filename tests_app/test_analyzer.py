@@ -327,7 +327,7 @@ class TestBPIC17AnalyzerEdgeCases(unittest.TestCase):
 
             try:
                 win.populate_from_bundle(bundle)
-                self.assertEqual(win.tabs.count(), 7)
+                self.assertEqual(win.tabs.count(), 8)
                 win.apply_outcome_filter()
                 wait_for_workers()
                 self.assertIsNotNone(win.current_outcome_result)

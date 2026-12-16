@@ -1,4 +1,4 @@
-"""Entrypoint for `python -m bpic17_app`."""
+"""Traceon command-line startup and legacy module entry point."""
 
 from __future__ import annotations
 
@@ -11,9 +11,7 @@ from bpic17_app import APP_TITLE
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser(
-        description=APP_TITLE
-    )
+    parser = argparse.ArgumentParser(prog="traceon", description=APP_TITLE)
     parser.add_argument(
         "--xes",
         type=str,
@@ -23,13 +21,8 @@ def main() -> int:
     args = parser.parse_args()
 
     xes_path = args.xes
-    if xes_path is not None:
-        if not os.path.isfile(xes_path):
-            parser.error(f"--xes must point to an existing file: {xes_path!r}")
-    else:
-        default_bpic = os.path.join("ignore_TUGAS-PM4PY", "BPI Challenge 2017.xes")
-        if os.path.isfile(default_bpic):
-            xes_path = default_bpic
+    if xes_path is not None and not os.path.isfile(xes_path):
+        parser.error(f"--xes must point to an existing file: {xes_path!r}")
 
     from bpic17_app.gui import launch_app
 

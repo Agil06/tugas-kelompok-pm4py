@@ -340,6 +340,20 @@ def _petri_net_to_graph(
     return nodes, edges, table_rows
 
 
+def petri_structure(net: Any) -> dict[str, int]:
+    silent = sum(transition.label is None for transition in net.transitions)
+    return {
+        "Places": len(net.places),
+        "Visible transitions": len(net.transitions) - silent,
+        "Silent transitions": silent,
+        "Arcs": len(net.arcs),
+    }
+
+
+def _petri_kpis(net: Any) -> list[tuple[str, str, str]]:
+    return [(name, f"{count:,}", "") for name, count in petri_structure(net).items()]
+
+
 def discover_process_model(
     df: pd.DataFrame,
     algorithm: str = "dfg_frequency",
@@ -563,17 +577,13 @@ def discover_process_model(
             if a != b and count > 0
         })
         rel_rows = []
-        causal_cnt = 0
-        parallel_cnt = 0
         for a, b in observed_pairs:
             ab = int(freq_dfg.get((a, b), 0))
             ba = int(freq_dfg.get((b, a), 0))
             if ab > 0 and ba > 0:
                 rel = "|| (Bidirectional)"
-                parallel_cnt += 1
             else:
                 rel = "→ (Causal A → B)" if ab > 0 else "← (Causal B → A)"
-                causal_cnt += 1
             rel_rows.append({
                 "activity_a": a,
                 "activity_b": b,
@@ -587,18 +597,12 @@ def discover_process_model(
                 ["count_a_to_b", "count_b_to_a"], ascending=False
             ).reset_index(drop=True)
 
-        kpis = [
-            ("Cases Covered", f"{kept_cases:,}", f"{case_coverage:.1f}% of {total_cases:,}"),
-            ("Places", f"{len(net.places):,}", f"Init: {len(im)} | Final: {len(fm)}"),
-            ("Transitions", f"{len(net.transitions):,}", f"Arcs: {len(net.arcs):,}"),
-            ("Footprint Pairs", f"{causal_cnt:,} → | {parallel_cnt:,} ||", "One-way and bidirectional"),
-        ]
         return DiscoveryResult(
             algorithm=algorithm,
             nodes=nodes,
             edges=edges,
             table_df=rel_df,
-            kpis=kpis,
+            kpis=_petri_kpis(net),
             direction="LR",
             notice=(
                 "Alpha treats bidirectional pairs as parallel evidence. "
@@ -613,63 +617,29 @@ def discover_process_model(
     # ------------------------------------------------------------------
     # 3. Heuristics Miner
     # ------------------------------------------------------------------
-    if algorithm == "heuristics":
+    if algorithm in ("heuristics", "heuristics_petri"):
         start_disc = perf_counter()
         heu_net = pm4py.discover_heuristics_net(
-            sub_df,
+            sub_df.copy(deep=False),
             dependency_threshold=float(dependency_threshold),
             min_act_count=1,
             min_dfg_occurrences=max(1, int(min_edge_freq)),
         )
-        disc_seconds = perf_counter() - start_disc
-
-        # --- Convert Heuristics Net to Petri net for evaluation ---
-        petri_net_obj: pm4py.objects.petri_net.obj.PetriNet | None = None
-        initial: pm4py.objects.petri_net.obj.Marking | None = None
-        final: pm4py.objects.petri_net.obj.Marking | None = None
-        conversion_notice: str = ""
-
-        try:
-            petri_res = pm4py.convert_to_petri_net(heu_net)
-            if isinstance(petri_res, tuple) and len(petri_res) >= 3:
-                petri_net_obj, initial, final = petri_res[0], petri_res[1], petri_res[2]
-                # Quick soundness check for notice
-                try:
-                    sound = pm4py.check_soundness(petri_net_obj, initial, final)
-                    conversion_notice = (
-                        f"Heuristics Net → Petri net converted. Soundness: {'Sound' if sound else 'Not Sound'}. "
-                        "Evaluation will compute all five metrics."
-                    )
-                except Exception:
-                    conversion_notice = (
-                        "Heuristics Net → Petri net converted. Soundness diagnostics unavailable."
-                    )
-            else:
-                conversion_notice = "Heuristics Net conversion returned unexpected result."
-        except Exception as e:
-            conversion_notice = f"Heuristics Net → Petri net conversion failed: {type(e).__name__}: {e}"
-            petri_net_obj = None
-
-        # Build DiscoveredPetriNet if conversion succeeded
-        petri_net: DiscoveredPetriNet | None = None
-        if petri_net_obj is not None and initial is not None and final is not None:
-            cases = int(sub_df["case:concept:name"].nunique()) if not sub_df.empty else 0
-            events = int(sub_df.shape[0]) if not sub_df.empty else 0
-            activities = int(sub_df["concept:name"].nunique()) if "concept:name" in sub_df.columns else 0
-            petri_net = DiscoveredPetriNet(
-                net=petri_net_obj,
-                initial=initial,
-                final=final,
-                log=sub_df,
-                algorithm="heuristics",
-                lifecycle=lifecycle,
-                top_k_variants=top_k_variants,
-                noise_threshold=noise_threshold,
-                cases=cases,
-                events=events,
-                activities=activities,
-                pm4py_version=pm4py.__version__,
-                discovery_seconds=disc_seconds,
+        net, im, fm = pm4py.convert_to_petri_net(heu_net)
+        model = DiscoveredPetriNet(
+            net, im, fm, sub_df, algorithm, lifecycle, top_k_variants, None,
+            kept_cases, len(sub_df), len(act_counts), pm4py.__version__, perf_counter() - start_disc,
+        )
+        if algorithm == "heuristics_petri":
+            nodes, edges, elements = _petri_net_to_graph(net, im, fm, include_element_rows=True)
+            return DiscoveryResult(
+                algorithm=algorithm,
+                nodes=nodes,
+                edges=edges,
+                table_df=pd.DataFrame(elements),
+                kpis=_petri_kpis(net),
+                direction="LR",
+                petri_net=model,
             )
 
         # --- Graphical rendering (Heuristics Net view) ---
@@ -766,9 +736,6 @@ def discover_process_model(
             ),
         ]
 
-        # Evaluation notice
-        eval_notice = conversion_notice or "Heuristics Miner discovered; evaluation via converted Petri net."
-
         return DiscoveryResult(
             algorithm=algorithm,
             nodes=nodes,
@@ -776,8 +743,8 @@ def discover_process_model(
             table_df=table_df,
             kpis=kpis,
             direction="LR",
-            notice=eval_notice,
-            petri_net=petri_net,
+            notice="Pairwise dependency view of the Heuristics Net. Short-loop rules can add edges.",
+            petri_net=model,
         )
 
     # ------------------------------------------------------------------
@@ -791,20 +758,12 @@ def discover_process_model(
         )
         discovery_seconds = perf_counter() - started
         nodes, edges, element_rows = _petri_net_to_graph(net, im, fm, include_element_rows=True)
-        tau_cnt = sum(1 for t in net.transitions if t.label is None)
-        vis_cnt = len(net.transitions) - tau_cnt
-        kpis = [
-            ("Cases Covered", f"{kept_cases:,}", f"{case_coverage:.1f}% of {total_cases:,}"),
-            ("Places", f"{len(net.places):,}", f"Noise threshold: {noise_threshold:.2f}"),
-            ("Visible Transitions", f"{vis_cnt:,}", f"Silent (τ): {tau_cnt:,}"),
-            ("Arcs", f"{len(net.arcs):,}", "Inductive Miner Petri net"),
-        ]
         return DiscoveryResult(
             algorithm=algorithm,
             nodes=nodes,
             edges=edges,
             table_df=pd.DataFrame(element_rows),
-            kpis=kpis,
+            kpis=_petri_kpis(net),
             direction="LR",
             petri_net=DiscoveredPetriNet(
                 net, im, fm, sub_df, algorithm, lifecycle, top_k_variants, noise_threshold,

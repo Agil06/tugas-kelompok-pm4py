@@ -85,14 +85,14 @@ QComboBox {{
     min-height: 27px; padding: 0px 7px; border-radius: 6px;
     background: {c['input']}; color: {c['text']}; border: 1px solid {c['strong']};
 }}
-QLineEdit#TableSearch {{
+QLineEdit#TableSearch, QLineEdit[analysisInput="true"] {{
     min-height: 34px; padding: 0px 12px; border-radius: 6px;
     background: {c['input']}; color: {c['text']}; border: 1px solid {c['strong']};
 }}
-QLineEdit#TableSearch:focus {{
+QLineEdit#TableSearch:focus, QLineEdit[analysisInput="true"]:focus {{
     border-color: {c['accent']};
 }}
-QLineEdit#TableSearch:disabled {{
+QLineEdit#TableSearch:disabled, QLineEdit[analysisInput="true"]:disabled {{
     color: {c['muted']};
 }}
 QFrame#NumericInput {{
@@ -128,6 +128,18 @@ QCheckBox, QMenuBar {{ color: {c['text']}; }}
 QComboBox QAbstractItemView, QMenu {{
     background: {c['panel']}; color: {c['text']}; border: 1px solid {c['strong']}; selection-background-color: {c['selected']};
 }}
+QListWidget#ActivitySelection, QPlainTextEdit {{
+    background: {c['input']}; color: {c['text']}; border: 1px solid {c['border']}; border-radius: 6px;
+    selection-background-color: {c['selected']};
+}}
+QListWidget#ActivitySelection::item {{ min-height: 25px; padding: 1px 7px; }}
+QTabWidget#SublogResults::pane {{ border: 1px solid {c['border']}; border-radius: 6px; }}
+QTabWidget#SublogResults QTabBar::tab {{
+    background: {c['panel']}; color: {c['secondary']}; padding: 7px 12px;
+    border: 1px solid {c['border']}; border-top-left-radius: 6px; border-top-right-radius: 6px;
+}}
+QTabWidget#SublogResults QTabBar::tab:selected {{ background: {c['elevated']}; color: {c['text']}; }}
+QTabWidget#SublogResults QTabBar::tab:disabled {{ color: {c['muted']}; }}
 QTableView {{ background: {c['panel']}; color: {c['text']}; alternate-background-color: {c['elevated']}; border: none; }}
 QTableView::item {{ padding: 3px 10px; border-bottom: 1px solid {c['border']}; }}
 QTableView::item:hover {{ background: {c['hover']}; }}

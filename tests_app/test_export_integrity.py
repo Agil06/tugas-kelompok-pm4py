@@ -244,7 +244,7 @@ class TestGuiExports(unittest.TestCase):
             self.until(win._workers_idle)
         self.assertNotEqual(worker_threads, [threading.get_ident()])
         self.assertEqual(read_metadata(output)["sections"]["duration"]["threshold_days"], 8.25)
-        self.assertEqual(read_metadata(output)["sections"]["rework"], "exercise_presets")
+        self.assertEqual(read_metadata(output)["sections"]["activity_endpoint"], "pinned_filters")
         self.assertEqual(read_csv(output)[-1][1], "Case duration >= 8.25 days")
         self.information.assert_called_once()
 

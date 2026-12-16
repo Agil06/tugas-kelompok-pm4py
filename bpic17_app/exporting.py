@@ -14,9 +14,10 @@ from pathlib import Path
 from typing import Any, TextIO
 
 import pandas as pd
+import pm4py
 
 
-PROVENANCE_FORMAT = "bpic17-csv-provenance-v1"
+PROVENANCE_FORMAT = "traceon-csv-provenance-v1"
 PROTECTED_PREFIX = "Text: "
 CSV_BATCH_ROWS = 25_000
 
@@ -35,9 +36,9 @@ def _protect_text(value: Any) -> Any:
 
 
 @contextmanager
-def _staged_file(destination: Path) -> Iterator[Path]:
+def _staged_file(destination: Path, *, suffix: str = "") -> Iterator[Path]:
     with tempfile.NamedTemporaryFile(
-        prefix=".bpic17-export-", dir=destination.parent, delete=False
+        prefix=".traceon-export-", suffix=suffix, dir=destination.parent, delete=False
     ) as file:
         staged = Path(file.name)
     try:
@@ -58,11 +59,25 @@ def _read_previous_companion(companion: Path, csv_name: str) -> bytes | None:
         record = None
     if (
         not isinstance(record, dict)
-        or record.get("format") != PROVENANCE_FORMAT
+        or record.get("format") not in (PROVENANCE_FORMAT, "bpic17-csv-provenance-v1")
         or record.get("csv_file") != csv_name
     ):
         raise FileExistsError(f"An unrelated file already exists at {companion}. Choose another filename.")
     return previous
+
+
+def export_sublog_xes(events: pd.DataFrame, path: str, *, protected: tuple[str, ...]) -> None:
+    """Publish a complete XES file while protecting the input and saved source."""
+    destination = Path(path).resolve()
+    if destination.suffix.lower() != ".xes":
+        raise ValueError("Choose an .xes filename.")
+    if any(destination == Path(source).resolve() or (
+        destination.exists() and Path(source).exists() and destination.samefile(source)
+    ) for source in protected):
+        raise ValueError("Choose a different filename to preserve the source log.")
+    with _staged_file(destination, suffix=".xes") as staged:
+        pm4py.write_xes(events, str(staged), show_progress_bar=False)
+        os.replace(staged, destination)
 
 
 def _write_export(
