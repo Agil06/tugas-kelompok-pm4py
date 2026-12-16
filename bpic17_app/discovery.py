@@ -614,13 +614,65 @@ def discover_process_model(
     # 3. Heuristics Miner
     # ------------------------------------------------------------------
     if algorithm == "heuristics":
+        start_disc = perf_counter()
         heu_net = pm4py.discover_heuristics_net(
             sub_df,
             dependency_threshold=float(dependency_threshold),
             min_act_count=1,
             min_dfg_occurrences=max(1, int(min_edge_freq)),
         )
+        disc_seconds = perf_counter() - start_disc
 
+        # --- Convert Heuristics Net to Petri net for evaluation ---
+        petri_net_obj: pm4py.objects.petri_net.obj.PetriNet | None = None
+        initial: pm4py.objects.petri_net.obj.Marking | None = None
+        final: pm4py.objects.petri_net.obj.Marking | None = None
+        conversion_notice: str = ""
+
+        try:
+            petri_res = pm4py.convert_to_petri_net(heu_net)
+            if isinstance(petri_res, tuple) and len(petri_res) >= 3:
+                petri_net_obj, initial, final = petri_res[0], petri_res[1], petri_res[2]
+                # Quick soundness check for notice
+                try:
+                    sound = pm4py.check_soundness(petri_net_obj, initial, final)
+                    conversion_notice = (
+                        f"Heuristics Net → Petri net converted. Soundness: {'Sound' if sound else 'Not Sound'}. "
+                        "Evaluation will compute all five metrics."
+                    )
+                except Exception:
+                    conversion_notice = (
+                        "Heuristics Net → Petri net converted. Soundness diagnostics unavailable."
+                    )
+            else:
+                conversion_notice = "Heuristics Net conversion returned unexpected result."
+        except Exception as e:
+            conversion_notice = f"Heuristics Net → Petri net conversion failed: {type(e).__name__}: {e}"
+            petri_net_obj = None
+
+        # Build DiscoveredPetriNet if conversion succeeded
+        petri_net: DiscoveredPetriNet | None = None
+        if petri_net_obj is not None and initial is not None and final is not None:
+            cases = int(sub_df["case:concept:name"].nunique()) if not sub_df.empty else 0
+            events = int(sub_df.shape[0]) if not sub_df.empty else 0
+            activities = int(sub_df["concept:name"].nunique()) if "concept:name" in sub_df.columns else 0
+            petri_net = DiscoveredPetriNet(
+                net=petri_net_obj,
+                initial=initial,
+                final=final,
+                log=sub_df,
+                algorithm="heuristics",
+                lifecycle=lifecycle,
+                top_k_variants=top_k_variants,
+                noise_threshold=noise_threshold,
+                cases=cases,
+                events=events,
+                activities=activities,
+                pm4py_version=pm4py.__version__,
+                discovery_seconds=disc_seconds,
+            )
+
+        # --- Graphical rendering (Heuristics Net view) ---
         nodes = [
             GraphNode(id=START_NODE_ID, label="Start", kind="start", detail="Process Start"),
             GraphNode(id=END_NODE_ID, label="End", kind="end", detail="Process End"),
@@ -713,6 +765,10 @@ def discover_process_model(
                 "Displayed dependency edges",
             ),
         ]
+
+        # Evaluation notice
+        eval_notice = conversion_notice or "Heuristics Miner discovered; evaluation via converted Petri net."
+
         return DiscoveryResult(
             algorithm=algorithm,
             nodes=nodes,
@@ -720,7 +776,8 @@ def discover_process_model(
             table_df=table_df,
             kpis=kpis,
             direction="LR",
-            notice="Pairwise dependency view of the Heuristics Net. Short-loop rules can add edges.",
+            notice=eval_notice,
+            petri_net=petri_net,
         )
 
     # ------------------------------------------------------------------

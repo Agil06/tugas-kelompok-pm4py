@@ -3524,7 +3524,9 @@ class MainWindow(QMainWindow):
             if res.nodes else ""
         )
         if res.petri_net and self._graph_summary:
-            self._graph_summary += " · I: initial tokens · F: final tokens"
+            # Only show I/F tokens for Alpha and Inductive Petri Net, not Heuristics (which uses converted net)
+            if res.algorithm in ("alpha", "inductive_petri"):
+                self._graph_summary += " · I: initial tokens · F: final tokens"
         self.disc_graph_body.setCurrentWidget(self.disc_graph_view if res.nodes else self.disc_empty_state)
         self.disc_graph_view.render_discovery(res)
 
@@ -3549,9 +3551,10 @@ class MainWindow(QMainWindow):
             compatible and not discovery_running and self.evaluation_worker is None
             and self._pending_discovery is None
         )
+        # Show Heuristics Miner support in tooltip
         self.evaluate_btn.setToolTip(
-            "Evaluate the displayed Petri net using its discovery input."
-            if compatible else "Discover an Alpha or Inductive Petri net to enable evaluation."
+            "Evaluate the displayed Petri net (Alpha, Heuristics, or Inductive) using its discovery input."
+            if compatible else "Discover an Alpha, Heuristics, or Inductive Petri net to enable evaluation."
         )
         self.evaluation_toggle.setEnabled(compatible)
         self.evaluation_export_btn.setEnabled(compatible and self._evaluation_result is not None and self._can_export())

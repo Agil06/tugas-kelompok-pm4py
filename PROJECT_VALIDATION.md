@@ -78,6 +78,7 @@ Hasil akhir suite adalah **73 lulus, 0 gagal, 0 dilewati** dalam 94,627 detik. T
 - Tes awal menunjukkan bahwa Alpha menambahkan kolom bantu pada DataFrame masukan. Discovery sekarang memberikan salinan struktural ke miner dan menyimpan proyeksi asli bersama model.
 - Penelusuran ulang Sepsis menunjukkan PM4Py tertahan di graf keterjangkauan pada evaluasi Inductive. Pemeriksaan soundness sekarang memakai proses terpisah dengan batas 60 detik. Hasil lewat batas dilaporkan sebagai **N/A**, sementara empat metrik kualitas tetap dijalankan pada model asli. Proses soundness menerima net dan dua marking hasil discovery melalui serialisasi objek PM4Py. Tidak ada inferensi status soundness dari empat metrik kualitas.
 - Pada run dengan beberapa pekerjaan berat bersamaan, tes respons proses soundness untuk net kecil ikut melewati batas. Run akhir memakai satu thread BLAS/OpenMP dan memberi waktu startup lebih panjang pada jalur keberhasilan di tes. Batas aplikasi tetap 60 detik.
+- Heuristics Miner kini menghasilkan Petri net yang dapat dievaluasi panel Evaluation (5 metrik: Soundness, Fitness, Precision, Generalization, Simplicity) melalui konversi Heuristics Net ke Petri Net PM4Py. Grafik tetap menampilkan Heuristics Net/dependency matrix.
 - PM4Py 2.7.23.13 memberi peringatan deprekasi pada `check_soundness`. Implementasi dan hasil di sini berlaku untuk versi yang diuji.
 
 ## Luaran pengumpulan
